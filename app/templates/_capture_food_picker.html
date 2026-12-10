@@ -1,0 +1,32 @@
+<form method="post" action="{{ url_for('capture_confirm_food', meal_id=m.meal_id) }}">
+  <input type="hidden" name="estimate" value="yes">
+  <div class="form" id="captureFoods">
+    <label>Food
+      <select name="food" required>
+        <option value="">Choose a food</option>
+        {% for food in catalog if food.id.startswith('legacy:') %}
+        <option value="{{ food.name }}">{{ food.name|capitalize }}</option>
+        {% endfor %}
+      </select>
+    </label>
+  </div>
+  <div class="row">
+    <button class="btn ghost" type="button" id="addCaptureFood">Add another food</button>
+    <button class="btn">Estimate quantities and save</button>
+  </div>
+</form>
+<script>
+(() => {
+  const foods = document.getElementById("captureFoods");
+  const add = document.getElementById("addCaptureFood");
+  add.onclick = () => {
+    const label = foods.firstElementChild.cloneNode(true);
+    const select = label.querySelector("select");
+    select.value = "";
+    select.required = false;
+    foods.append(label);
+    add.disabled = foods.children.length >= 6;
+    select.focus();
+  };
+})();
+</script>

@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Analysing your capture…</h1>
+<p>The result will open automatically.</p>
+{% endblock %}
+{% block scripts %}<script>setTimeout(() => location.reload(), 1500);</script>{% endblock %}

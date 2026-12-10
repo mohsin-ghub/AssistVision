@@ -1,0 +1,53 @@
+{% set t = rec.tiles %}
+<div class="tiles" data-updated="{{ rec.updated }}">
+  <div><div class="big">{{ t.meals_total }}</div><div class="muted">meals recorded</div></div>
+  <div><div class="big">{{ t.meals_today }}</div><div class="muted">meals today</div></div>
+  <div><div class="big">{{ t.eaten_pct_7d|pct }}</div><div class="muted">eaten, last 7 days</div></div>
+  <div><div class="big">{{ t.captures }}</div><div class="muted">plates photographed</div></div>
+  <div class="{{ 'warn' if t.alerting }}"><div class="big">{{ t.alerts_7d }}</div><div class="muted">alerts, last 7 days</div></div>
+</div>
+{% if t.alerting %}<div class="alert"><strong>Eating less now:</strong> {% for a in t.alerting %}<a href="{{ url_for('dashboard', rid=a.id) }}">{{ a.name }}</a>{{ ', ' if not loop.last }}{% endfor %}.</div>{% endif %}
+
+<div class="row"><h3>Meals <span class="count">{{ rec.total }}</span></h3>
+  <a class="dl" href="{{ url_for('records_meals_csv') }}?{{ request.query_string.decode() }}">Download CSV</a></div>
+{% if rec.meals %}
+<div class="scroll"><table class="list records">
+  <thead><tr><th>When</th><th>Person</th><th>Meal</th><th class="num">Served</th><th class="num">Left</th><th class="num">kcal</th><th class="num">Eaten</th><th>Source</th><th>Photos</th></tr></thead>
+  <tbody>
+  {% for m in rec.meals %}
+  <tr>
+    <td class="nowrap">{{ m.served_at|dshort }}, {{ m.served_at|hm }}</td>
+    <td><a href="{{ url_for('dashboard', rid=m.resident_id) }}">{{ m.resident }}</a></td>
+    <td>{{ m.label or '–' }}{% if m['items'] and m['items']|join(', ')|lower != (m.label or '')|lower %}<div class="muted">{{ m['items']|join(', ') }}</div>{% endif %}</td>
+    {% if m.source in ('glasses', 'photo') %}<td class="num muted" colspan="2">photo</td>
+    {% else %}<td class="num">{{ m.served_g|round|int }} g</td><td class="num">{{ m.left_g|round|int }} g</td>{% endif %}
+    <td class="num">{{ m.kcal|round|int if m.kcal is not none else '' }}</td>
+    <td class="num {{ 'lowtxt' if m.low }}">{{ m.eaten_pct|pct }}</td>
+    <td><span class="tag">{{ m.source }}</span></td>
+    <td>{% if m.capture_id %}<a href="{{ url_for('capture_detail', meal_id=m.capture_id) }}">View</a>{% else %}<span class="muted">–</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% if rec.pages > 1 %}{% set f = rec.filters %}
+<div class="pager">
+  {% if rec.page > 1 %}<a href="{{ url_for('records', **dict(f, page=rec.page - 1)) }}">← Newer</a>{% endif %}
+  <span class="muted">Page {{ rec.page }} of {{ rec.pages }}</span>
+  {% if rec.page < rec.pages %}<a href="{{ url_for('records', **dict(f, page=rec.page + 1)) }}">Older →</a>{% endif %}
+</div>{% endif %}
+{% else %}<p class="muted">No meals match.</p>{% endif %}
+
+<div class="grid2">
+<section>
+  <div class="row"><h3>Plate photos <span class="count">{{ rec.captures|length }}</span></h3>
+    <a class="dl" href="{{ url_for('records_captures_csv') }}">Download CSV</a></div>
+  {% set captures = rec.captures %}{% include "_captures.html" %}
+</section>
+<section>
+  <h3>Alerts <span class="count">{{ rec.alerts|length }}</span></h3>
+  {% if rec.alerts %}<table class="list"><tbody>{% for a in rec.alerts %}
+    <tr><td class="nowrap">{{ a.created|dshort }}</td><td><a href="{{ url_for('dashboard', rid=a.resident_id) }}">{{ a.resident }}</a>: {{ a.message }}<div class="muted">Recorded for: {{ a.notified or '–' }}</div></td></tr>
+  {% endfor %}</tbody></table>
+  {% else %}<p class="muted">No alerts.</p>{% endif %}
+</section>
+</div>

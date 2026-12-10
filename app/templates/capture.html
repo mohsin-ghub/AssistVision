@@ -1,0 +1,531 @@
+{% extends "base.html" %}
+{% block title %}Capture · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('home') }}">← Dashboard</a>
+<h1>Capture a meal</h1>
+<p class="lead">Capture the served meal, then review its foods and consumed quantities. You can add leftovers photos to compare portions.</p>
+{% if resumed %}<p>Adding leftovers for <a href="{{ url_for('capture_detail', meal_id=resumed.meal_id) }}">{{ resumed.label or resumed.meal_id }}</a>.</p>{% endif %}
+<div class="tabs">
+  <button class="tab on" data-src="glasses">Camera glasses</button>
+  <button class="tab" data-src="webcam">This computer's camera</button>
+</div>
+<div class="grid2">
+  <section>
+    <div class="feed">
+      <img id="glassesFeed" class="hidden" alt="Live view from the camera glasses">
+      <video id="webcamFeed" class="hidden" autoplay playsinline muted></video>
+      <img id="esp32Feed" alt="Live view from the ESP32-CAM">
+      <div id="feedMsg" class="feedmsg">Connect to preview the ESP32-CAM.</div>
+    </div>
+    <div id="thumbs" class="thumbs"></div>
+  </section>
+  <section class="panel">
+    <div id="glassesSettings">
+      <label>Camera <select id="glassesSelect">
+        <option value="esp32-cam">ESP32-CAM (Wi-Fi)</option>
+        <option value="burst">AssistVision glasses (burst capture)</option>
+      </select></label>
+      <div id="esp32Settings">
+        <label>ESP32-CAM IP address
+          <input id="esp32Ip" value="192.168.1.5" spellcheck="false" autocomplete="off">
+        </label>
+        <button class="btn ghost" id="esp32Connect" type="button">Connect</button>
+        <button class="btn ghost" id="esp32Disconnect" type="button" disabled>Disconnect</button>
+      </div>
+      <div id="burstGlassesSettings" class="hidden">
+        <label>Glasses address
+          <input id="glassesHost" value="{{ glasses }}" placeholder="192.168.1.42"></label>
+        <button class="btn ghost" id="saveHost" type="button">Connect</button>
+        <p class="muted small" id="glassesInfo"></p>
+      </div>
+    </div>
+    <div id="webcamSettings" class="hidden">
+      <label>Camera <select id="webcamSelect">
+        <option value="">Default camera</option>
+      </select></label>
+    </div>
+    {% if not resumed %}<label>Meal label or comma-separated foods (optional) <input id="label" placeholder="e.g. rice, sambar"></label>{% endif %}
+    <button class="btn capture-action" id="captureGlasses" type="button" disabled>{{ 'Capture leftovers' if resumed else 'Capture & analyse' }}</button>
+    <button class="btn capture-action hidden" id="captureWebcam" type="button">{{ 'Capture leftovers' if resumed else 'Capture & analyse' }}</button>
+    <p class="muted small" id="burstMsg" role="status"></p>
+    <button class="btn ghost hidden" id="leftovers" type="button">Add leftovers photo (optional)</button>
+    <label>Upload JPEG photos <input id="photoFiles" type="file" accept="image/jpeg" multiple></label>
+    <button class="btn ghost" id="uploadPhotos" type="button">Upload {{ 'leftovers' if resumed else 'served' }} photos</button>
+  </section>
+</div>
+<section class="panel hidden" id="analysisCard" aria-live="polite"></section>
+<h3>Saved captures</h3>
+<p class="muted">Stored on this computer: photos in <code>{{ store }}</code>, one row per burst in the app database.</p>
+<div id="captures">{% include "_captures.html" %}</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const FRAMES = {{ burst_frames }}, GAP_MS = {{ burst_gap_ms }};
+  const $ = id => document.getElementById(id);
+  const img = $("glassesFeed"), video = $("webcamFeed"), msg = $("feedMsg");
+  const webcamSelect = $("webcamSelect"), glassesSelect = $("glassesSelect");
+  const esp32Feed = $("esp32Feed"), esp32Ip = $("esp32Ip");
+  const resumed = {{ resumed|tojson }};
+  const residentId = {{ resident_id|tojson }};
+  const legacyPortion = {{ legacy_portion|tojson }};
+  const analysisEnabled = {{ analysis_enabled|tojson }};
+  let src = "glasses", stream = null, glassesTimer, busy = false;
+  let webcamRequest = 0, esp32Connection = null, esp32Ready = false, previewUrl = "";
+  let activeMealId = resumed.meal_id || "", activeLabel = resumed.label || "";
+  let latestId = "";
+  let captureSequence = 0;
+  const usingEsp32 = () => src === "glasses" && glassesSelect.value === "esp32-cam";
+  const usingBurstGlasses = () => src === "glasses" && glassesSelect.value === "burst";
+
+  const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
+  const pad = n => String(n).padStart(2, "0");
+  const stamp = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  function newMealId() {
+    let d = new Date(), id = stamp(d);
+    if (id <= latestId) {
+      const m = latestId.match(/^(\d{4})-(\d\d)-(\d\d)-(\d\d)(\d\d)(\d\d)$/);
+      d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6] + 1);
+      id = stamp(d);
+    }
+    latestId = id;
+    return id;
+  }
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+  function renderResult(capture) {
+    const card = $("analysisCard"), analysis = capture && capture.analysis;
+    card.replaceChildren();
+    card.classList.remove("hidden");
+    const heading = element("div", capture.label || capture.meal_id, "row");
+    const title = element("h2", "Capture result");
+    heading.prepend(title);
+    card.append(heading);
+    const thumb = capture.served && capture.served.thumb;
+    if (thumb) {
+      const photo = element("img");
+      photo.src = thumb;
+      photo.alt = "Served meal";
+      photo.className = "capture-thumb";
+      card.append(photo);
+    }
+    let status = analysisEnabled ? "Food analysis is queued…" : "Automatic analysis is disabled.";
+    if (analysis) {
+      status = ({identifying: "Identifying food…", identified: "Calculating quantity and nutrition…",
+        analysing: "Analysing leftovers…", done: "Analysis complete", unavailable: "Food identification unavailable",
+        error: "Analysis failed",
+        confirmation_required: "Food confirmation required. Open the entry to confirm or correct it.",
+        weight_required: "Food recognized. Open the entry to add weights."})
+        [analysis.status] || analysis.status;
+      if (analysis.error) status += ` — ${analysis.error}`;
+    }
+    card.append(element("p", status, "muted"));
+    if (analysis && analysis.foods && analysis.foods.length) {
+      const pills = element("div", null, "foods");
+      analysis.foods.forEach(food => pills.append(element("span",
+        food.score == null ? food.name : `${food.name} ${Math.round(food.score * 100)}%`, "food")));
+      card.append(pills);
+    }
+    if (analysis && analysis.items && analysis.items.length) {
+      const table = element("table", null, "list");
+      table.innerHTML = "<thead><tr><th>Food</th><th class=num>Grams</th><th class=num>kcal</th><th class=num>Protein</th>" +
+        "<th class=num>Carbs</th><th class=num>Fat</th><th>Quantity</th></tr></thead>";
+      const body = element("tbody");
+      analysis.items.forEach(item => {
+        const row = element("tr");
+        const quantity = ({mat: "estimated (mat)", plate: "estimated (plate)",
+          "overhead marker": "estimated (overhead marker)",
+          "apple marker": "estimated (50 mm marker)"})[item.quantity] || "typical serving";
+        row.append(element("td", item.name));
+        [[item.grams, " g"], [item.kcal, ""], [item.protein_g, " g"], [item.carbs_g, " g"], [item.fat_g, " g"]]
+          .forEach(([value, unit]) => row.append(element("td", value == null ? "—" : value + unit, "num")));
+        const tag = element("td"); tag.append(element("span", quantity, "tag")); row.append(tag);
+        body.append(row);
+      });
+      const totalRow = element("tr", null, "muted");
+      totalRow.append(element("td", "Total"));
+      [[analysis.grams, " g"], [analysis.kcal, ""], [analysis.protein_g, " g"], [analysis.carbs_g, " g"], [analysis.fat_g, " g"]]
+        .forEach(([value, unit]) => totalRow.append(element("td", value == null ? "—" : value + unit, "num")));
+      totalRow.append(element("td"));
+      body.append(totalRow);
+      table.append(body);
+      const scroll = element("div", null, "scroll");
+      scroll.append(table);
+      card.append(scroll);
+    }
+    if (analysis && analysis.method) {
+      const description = ({mat: "Quantity estimated using the marker mat.",
+        plate: "Quantity estimated from the plate outline.",
+        "overhead marker": "Quantity estimated from visible area using the 50 mm overhead marker.",
+        "apple marker": "Apple weight estimated using a 50 mm reference marker."})[analysis.method];
+      const someTypical = description && analysis.items?.some(item => item.quantity === "serving");
+      card.append(element("p", someTypical ? description + " Typical servings were used for the other items." :
+        description || "Quantity estimated from typical servings.",
+        "muted small"));
+    }
+    const actions = element("div", null, "row");
+    const open = element("a", "Edit foods and quantities", "btn ghost");
+    open.href = `/capture/m/${encodeURIComponent(capture.meal_id)}?edit=1#food-editor`;
+    actions.append(open);
+    card.append(actions);
+  }
+  async function refreshCaptures() {
+    try {
+      const response = await fetch("{{ url_for('capture_table') }}");
+      if (response.ok) $("captures").innerHTML = await response.text();
+    } catch (_) {}
+  }
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function pollResult(mealId, phase, sequence) {
+    const slowAt = Date.now() + 90000;
+    const output = $("burstMsg");
+    while (sequence === captureSequence) {
+      try {
+        const response = await fetch("{{ url_for('api_captures') }}");
+        const captures = await response.json();
+        if (sequence !== captureSequence) return;
+        const capture = captures.find(row => row.meal_id === mealId);
+        if (capture) {
+          const status = capture.analysis?.status;
+          const portionStatus = capture.portion_review?.status;
+          const comparing = phase === "cleared" && !legacyPortion &&
+            (!portionStatus || portionStatus === "waiting for leftovers");
+          renderResult(comparing ? {...capture, analysis: {status: "analysing"}} : capture);
+          let message;
+          if (phase === "cleared" && !legacyPortion) {
+            if (!comparing) {
+              message = "Open the entry to review leftovers and confirm consumed quantities.";
+            }
+          } else if (status === "done") {
+            message = "Saved to the dashboard.";
+          } else if (status === "confirmation_required" || status === "weight_required") {
+            message = "Photo saved to Pending Review on the dashboard.";
+          } else if (status === "error" || status === "unavailable") {
+            message = "Photo saved to Pending Review. Automatic analysis was unavailable or did not finish.";
+          }
+          if (message) {
+            output.textContent = message;
+            refreshCaptures();
+            return;
+          }
+        }
+      } catch (_) {}
+      if (sequence !== captureSequence) return;
+      const slow = Date.now() >= slowAt;
+      if (slow) output.textContent = "Photos are saved. Analysis is taking longer than expected. You can open the entry now.";
+      await sleep(slow ? 10000 : 2000);
+    }
+  }
+
+  function nextGlassesFrame() {
+    if (!usingBurstGlasses()) return;
+    img.src = "{{ url_for('glasses_frame') }}?t=" + Date.now();
+  }
+  img.onload = () => {
+    if (!usingBurstGlasses()) return;
+    say("");
+    glassesTimer = setTimeout(nextGlassesFrame, busy ? 1000 : 150);
+  };
+  img.onerror = () => {
+    if (!usingBurstGlasses()) return;
+    say("Glasses not reachable at " + $("glassesHost").value + ". Check the address and connection. Retrying…", true);
+    glassesTimer = setTimeout(nextGlassesFrame, 2000);
+  };
+  async function glassesStatus() {
+    try {
+      const response = await fetch("{{ url_for('glasses_status') }}"), status = await response.json();
+      $("glassesInfo").textContent = status.ok
+        ? `Connected: ${status.firmware}, sensor ${status.sensor || "?"}, ${status.framesize}`
+        : "Not connected: " + status.error;
+    } catch (error) { $("glassesInfo").textContent = "Not connected: " + error; }
+  }
+  $("saveHost").onclick = async () => {
+    const response = await fetch("{{ url_for('capture_settings') }}", {method: "POST",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({glasses: $("glassesHost").value})});
+    if (!response.ok) { $("glassesInfo").textContent = (await response.json()).error; return; }
+    if (!usingBurstGlasses()) return;
+    clearTimeout(glassesTimer);
+    say("Connecting…");
+    glassesStatus();
+    nextGlassesFrame();
+  };
+
+  async function startWebcam(deviceId) {
+    stopWebcam();
+    const currentRequest = webcamRequest;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      say("Open this page at localhost or HTTPS to use the camera.", true); return;
+    }
+    say("Starting camera…");
+    try {
+      const nextStream = await navigator.mediaDevices.getUserMedia({audio: false, video: {
+        deviceId: deviceId ? {exact: deviceId} : undefined, width: {ideal: 1920}, height: {ideal: 1080}}});
+      if (currentRequest !== webcamRequest) {
+        nextStream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      stream = nextStream;
+      video.srcObject = stream;
+      await video.play();
+      if (currentRequest !== webcamRequest) return;
+      say("");
+      const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === "videoinput");
+      if (currentRequest !== webcamRequest || !cameras.length) return;
+      const active = nextStream.getVideoTracks()[0].getSettings().deviceId;
+      webcamSelect.replaceChildren(...cameras.map((device, index) =>
+        new Option(device.label || "Camera " + (index + 1), device.deviceId)));
+      if (cameras.some(device => device.deviceId === active)) webcamSelect.value = active;
+    } catch (error) {
+      if (currentRequest !== webcamRequest) return;
+      say(error.name === "NotAllowedError" ? "Camera permission was denied." :
+        error.name === "NotFoundError" ? "No camera found." : "Could not start the camera: " + error.message, true);
+    }
+  }
+  function stopWebcam() {
+    webcamRequest++;
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    stream = null;
+    video.srcObject = null;
+  }
+  function updateCameraButtons() {
+    webcamSelect.disabled = busy;
+    glassesSelect.disabled = busy;
+    esp32Ip.disabled = busy || !!esp32Connection;
+    $("esp32Connect").disabled = busy || !!esp32Connection;
+    $("esp32Disconnect").disabled = busy || !esp32Connection;
+    $("captureGlasses").disabled = busy || (usingEsp32() && !esp32Ready);
+    $("captureWebcam").disabled = busy;
+    $("leftovers").disabled = busy || (usingEsp32() && !esp32Ready);
+  }
+  function stopEsp32() {
+    esp32Connection?.abort();
+    esp32Connection = null;
+    esp32Ready = false;
+    esp32Feed.removeAttribute("src");
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = "";
+    updateCameraButtons();
+  }
+  const postEsp32 = (url, data, signal) => fetch(url, {method: "POST", signal,
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify({...data, ip: esp32Ip.value.trim()})});
+
+  async function connectEsp32() {
+    stopEsp32();
+    const connection = esp32Connection = new AbortController();
+    updateCameraButtons();
+    say("Connecting to ESP32-CAM…");
+    let watchdog;
+    function resetTimeout() {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (esp32Connection !== connection) return;
+        stopEsp32();
+        say("ESP32-CAM preview timed out. Check its IP, power and Wi-Fi, then reconnect.", true);
+      }, 8000);
+    }
+    resetTimeout();
+    try {
+      const response = await postEsp32("{{ url_for('esp32_stream') }}", {}, connection.signal);
+      if (!response.ok) throw new Error((await response.json().catch(() => null))?.error ||
+        `ESP32-CAM preview failed (HTTP ${response.status}).`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = new Uint8Array(), length = 0;
+      while (esp32Connection === connection) {
+        const {value, done} = await reader.read();
+        if (esp32Connection !== connection) return;
+        if (done) throw new Error("ESP32-CAM disconnected. Check its power and Wi-Fi, then reconnect.");
+        const combined = new Uint8Array(buffer.length + value.length);
+        combined.set(buffer);
+        combined.set(value, buffer.length);
+        buffer = combined;
+        // CameraWebServer sends each MJPEG part with a Content-Length header.
+        while (buffer.length) {
+          if (!length) {
+            const header = decoder.decode(buffer.subarray(0, 1024));
+            const end = header.indexOf("\r\n\r\n");
+            if (end < 0 && buffer.length < 1024) break;
+            length = Number(header.slice(0, end).match(/Content-Length: *(\d+)/i)?.[1]);
+            if (end < 0 || !(length > 0 && length <= 4 * 1024 * 1024)) {
+              throw new Error("Invalid ESP32-CAM preview. Check that CameraWebServer is running.");
+            }
+            buffer = buffer.subarray(end + 4);
+          }
+          if (buffer.length < length) break;
+          const frame = buffer.subarray(0, length);
+          if (frame[0] !== 0xff || frame[1] !== 0xd8 || frame[length - 2] !== 0xff || frame[length - 1] !== 0xd9) {
+            throw new Error("ESP32-CAM returned an incomplete preview frame. Reconnect and try again.");
+          }
+          const previousUrl = previewUrl;
+          previewUrl = URL.createObjectURL(new Blob([frame], {type: "image/jpeg"}));
+          esp32Feed.src = previewUrl;
+          if (previousUrl) URL.revokeObjectURL(previousUrl);
+          buffer = buffer.subarray(length);
+          length = 0;
+          resetTimeout();
+          if (!esp32Ready) {
+            esp32Ready = true;
+            try { sessionStorage.setItem("captureEsp32Ip", esp32Ip.value.trim()); } catch (_) {}
+            updateCameraButtons();
+            say("");
+          }
+        }
+      }
+    } catch (error) {
+      if (esp32Connection !== connection) return;
+      stopEsp32();
+      say(error.message, true);
+    } finally {
+      clearTimeout(watchdog);
+    }
+  }
+  window.addEventListener("pagehide", stopEsp32);
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && usingEsp32()) say("Connect to preview the ESP32-CAM.");
+  });
+  $("esp32Connect").onclick = connectEsp32;
+  $("esp32Disconnect").onclick = () => {
+    stopEsp32();
+    say("ESP32-CAM disconnected.");
+  };
+  function selectCamera() {
+    stopEsp32();
+    const esp32 = usingEsp32();
+    const burst = usingBurstGlasses();
+    clearTimeout(glassesTimer);
+    img.removeAttribute("src");
+    img.classList.toggle("hidden", !burst);
+    video.classList.toggle("hidden", src !== "webcam");
+    esp32Feed.classList.toggle("hidden", !esp32);
+    $("esp32Settings").classList.toggle("hidden", !esp32);
+    $("burstGlassesSettings").classList.toggle("hidden", !burst);
+    if (src === "webcam") {
+      startWebcam(webcamSelect.value);
+      return;
+    }
+    stopWebcam();
+    if (esp32) {
+      say("Connect to preview the ESP32-CAM.");
+    } else if (burst) {
+      say("Connecting…");
+      glassesStatus();
+      nextGlassesFrame();
+    }
+  }
+  webcamSelect.onchange = () => startWebcam(webcamSelect.value);
+  glassesSelect.onchange = () => {
+    try { sessionStorage.setItem("captureGlassesCamera", glassesSelect.value); } catch (_) {}
+    selectCamera();
+  };
+  function setSource(source) {
+    src = source;
+    try { sessionStorage.setItem("captureSource", source); } catch (_) {}
+    document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("on", tab.dataset.src === source));
+    $("glassesSettings").classList.toggle("hidden", source !== "glasses");
+    $("captureGlasses").classList.toggle("hidden", source !== "glasses");
+    $("webcamSettings").classList.toggle("hidden", source !== "webcam");
+    $("captureWebcam").classList.toggle("hidden", source !== "webcam");
+    selectCamera();
+  }
+  document.querySelectorAll(".tab").forEach(tab => tab.onclick = () => {
+    if (!busy && src !== tab.dataset.src) setSource(tab.dataset.src);
+  });
+
+  const grab = () => new Promise((resolve, reject) => {
+    if (!stream || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) {
+      reject(new Error("the camera is not ready"));
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("could not capture a camera frame")), "image/jpeg", 0.95);
+  });
+  async function capture(phase, files) {
+    if (busy || (!files && usingEsp32() && !esp32Ready)) return;
+    const mealId = phase === "served" ? newMealId() : activeMealId;
+    const label = phase === "served" ? $("label").value.trim() : activeLabel;
+    if (!mealId) return;
+    const sequence = ++captureSequence, output = $("burstMsg");
+    const button = files ? $("uploadPhotos") : src === "glasses" ? $("captureGlasses") : $("captureWebcam");
+    button.disabled = busy = true;
+    updateCameraButtons();
+    $("thumbs").replaceChildren();
+    try {
+      let response;
+      const target = {meal_id: mealId, phase, label};
+      if (residentId !== null) target.resident_id = residentId;
+      if (files) {
+        output.textContent = "Uploading photos…";
+        const form = new FormData();
+        for (const [key, value] of Object.entries(target)) form.append(key, value);
+        for (const file of files) form.append("frames", file);
+        response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
+      } else if (usingEsp32()) {
+        output.textContent = "Taking an ESP32-CAM photo…";
+        response = await postEsp32("{{ url_for('esp32_still') }}", target);
+      } else if (usingBurstGlasses()) {
+        output.textContent = phase === "served" ? "Capturing served food… turn slowly across the plate." :
+          "Capturing leftovers… turn slowly across the plate.";
+        response = await fetch("{{ url_for('glasses_burst') }}", {method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(target)});
+      } else {
+        if (!stream || !video.videoWidth) throw new Error("camera is not running");
+        const form = new FormData();
+        for (const [key, value] of Object.entries(target)) form.append(key, value);
+        form.append("framesize", video.videoWidth + "x" + video.videoHeight);
+        for (let index = 0; index < FRAMES; index++) {
+          output.textContent = `Frame ${index + 1}/${FRAMES}: move slowly across the plate…`;
+          form.append("frames", await grab(), `frame_${String(index).padStart(2, "0")}.jpg`);
+          await sleep(GAP_MS);
+        }
+        response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
+      }
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) throw new Error(result?.error || `server returned HTTP ${response.status}`);
+      if (phase === "served") {
+        activeMealId = mealId;
+        activeLabel = label;
+        $("leftovers").classList.remove("hidden");
+      } else {
+        $("leftovers").classList.add("hidden");
+      }
+      output.textContent = !analysisEnabled ? "Photos saved. Open the entry to enter foods and quantities." :
+        phase === "served" ? "Photos saved. Identifying food…" : "Leftovers saved. Comparing the photos…";
+      $("thumbs").innerHTML = (result.frames || []).map(url => `<img src="${url}" alt="Captured frame">`).join("");
+      const thumb = result.frames[Math.floor(result.frames.length / 2)];
+      renderResult({meal_id: mealId, label, served: phase === "served" ? {thumb} : null,
+        analysis: analysisEnabled ? {status: phase === "served" ? "identifying" : "analysing"} : null});
+      refreshCaptures();
+      if (analysisEnabled) pollResult(mealId, phase, sequence);
+    } catch (error) {
+      output.textContent = "Capture failed: " + error.message;
+    } finally {
+      button.disabled = busy = false;
+      updateCameraButtons();
+    }
+  }
+  const initialPhase = resumed.meal_id ? "cleared" : "served";
+  $("captureGlasses").onclick = () => capture(initialPhase);
+  $("captureWebcam").onclick = () => capture(initialPhase);
+  $("leftovers").onclick = () => capture("cleared");
+  $("uploadPhotos").onclick = () => {
+    const files = $("photoFiles").files;
+    if (files.length) capture(initialPhase, files);
+    else $("burstMsg").textContent = "Choose at least one JPEG photo.";
+  };
+  let initialSource = "glasses";
+  try {
+    if (sessionStorage.getItem("captureSource") === "webcam") initialSource = "webcam";
+    if (sessionStorage.getItem("captureGlassesCamera") === "burst") glassesSelect.value = "burst";
+    esp32Ip.value = sessionStorage.getItem("captureEsp32Ip") || esp32Ip.value;
+  } catch (_) {}
+  setSource(initialSource);
+})();
+</script>
+{% endblock %}

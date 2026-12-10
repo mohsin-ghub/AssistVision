@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Pending Review · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('dashboard', rid=r.id, day=day) }}">← Dashboard</a>
+<h1>Pending Review{% if pending %} ({{ pending|length }}){% endif %}</h1>
+<p class="muted">{{ r.name }}</p>
+{% for capture in pending %}
+<section class="panel">
+  <div class="row head">
+    <div class="row entry-head">
+      {% if capture.served.thumb %}<img class="capture-thumb" src="{{ capture.served.thumb }}" alt="Served meal">{% endif %}
+      <div>
+        <div class="entry-time">{{ capture.served.created[:10]|dlong }} · {{ capture.served.created|hm }}</div>
+        {% if capture.label %}<div class="entry-title">{{ capture.label }}</div>{% endif %}
+        <p class="muted small">{{ 'Food Details Incomplete – Pending Review' if capture.served.recorded_source
+                                 else 'Weight Needed – Pending Review' if capture.analysis and capture.analysis.status == 'weight_required'
+                                 else 'Unidentified Food – Pending Review' }}</p>
+      </div>
+    </div>
+    <a class="btn ghost" href="{{ url_for('capture_detail', meal_id=capture.meal_id, edit=1, _anchor='food-editor') }}">Review capture</a>
+  </div>
+</section>
+{% else %}
+<p>No captures are waiting for review.</p>
+{% endfor %}
+{% endblock %}

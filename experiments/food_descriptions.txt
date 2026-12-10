@@ -1,0 +1,61 @@
+idli|round soft steamed rice and lentil cakes, white domes sometimes coated with orange podi
+dosa|thin golden fermented rice crepe, folded or rolled with crisp browned surface
+sambar|orange brown lentil and vegetable stew with curry leaves and chunks
+chapati|thin round tan whole wheat flatbread with dark toasted spots
+dal|soft cooked lentils in yellow or brown gravy with spice tempering
+upma|pale coarse semolina grains with curry leaves mustard seeds and vegetables
+pongal|soft mashed rice and moong lentils with peppercorns cashews and ghee
+curd rice|white rice grains coated in yogurt with mustard seeds and curry leaves
+rasam|thin reddish tamarind and tomato broth with herbs
+idiyappam|steamed nests of fine white rice noodles or string hoppers
+biryani|spiced long grain rice with layered yellow white and brown grains
+poha|flattened yellow rice flakes with peanuts mustard seeds and curry leaves
+paratha|thick flaky layered browned Indian flatbread
+khichdi|soft yellow rice and lentils cooked together into a thick porridge
+chole|whole chickpeas in thick reddish brown masala gravy
+palak paneer|white paneer cubes in thick green spinach puree
+aloo gobi|turmeric colored potato chunks and cauliflower florets in dry masala
+pulao|separate long rice grains with peas carrots and whole spices
+raita|white yogurt with chopped cucumber onion or boondi
+kheer|creamy sweet milk pudding with rice strands and nuts
+vada|golden brown fried lentil fritter often shaped like a ring
+uttapam|thick round fermented rice pancake with a browned base and chopped onion or tomato
+puri|round puffy golden fried wheat bread hollow at the center
+dhokla|yellow spongy steamed chickpea flour squares topped with mustard seeds
+samosa|triangular golden fried pastry with potato filling
+rajma|red kidney beans visible in thick tomato gravy
+coconut chutney|pale coarse ground coconut dip with black mustard seeds
+avial|batons of mixed vegetables coated in pale coconut yogurt gravy
+thoran|finely chopped vegetables stir fried with grated white coconut
+lemon rice|separate yellow rice grains with peanuts curry leaves and mustard seeds
+pesarattu|green mung bean crepe browned on the surface
+appam|white rice pancake with lacy thin edges and a thick soft center
+kootu|soft cooked vegetables and lentils in thick coconut gravy
+fried rice|separate stir fried rice grains dotted with chopped vegetables
+omelette|folded or round yellow cooked egg with browned patches
+porridge|thick creamy cooked cereal in a bowl
+rice|plain cooked white rice grains in a mound
+curd|plain white set yogurt with smooth creamy surface
+milk|opaque white liquid in a cup or glass
+chicken curry|chunks of chicken in spiced reddish brown gravy
+fish curry|fish steaks or fillets in orange spiced gravy
+egg curry|boiled eggs whole or halved with yellow yolks in orange masala gravy
+mixed vegetable curry|assorted vegetable chunks in spiced gravy
+beans poriyal|short green bean pieces tossed with grated coconut
+cabbage poriyal|shredded pale cabbage stir fried with coconut and mustard seeds
+keerai|cooked chopped dark leafy greens
+pickle|small oily pieces of mango or lemon coated in red spices
+papad|thin crisp bubbled lentil wafer
+bread|sliced loaf with pale crumb and browned crust
+banana|elongated curved fruit with yellow peel or pale flesh
+apple|round red or green fruit with a stem
+dragon fruit|pink scaled skin and white or magenta flesh dotted with black seeds
+salad|mixture of fresh raw vegetables in bite sized pieces
+soup|liquid broth or smooth puree served in a bowl
+noodles|long thin strands of cooked dough tangled together
+pasta|cooked wheat tubes spirals or ribbons in sauce
+pizza|baked flat crust with tomato sauce melted cheese and toppings
+sandwich|filling between slices of bread
+ragi porridge|thick brown or purple finger millet cereal
+kurma|vegetables or meat in creamy spiced coconut or nut gravy
+wheat upma|coarse cracked wheat grains cooked with vegetables and curry leaves

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Records · AssistVision Care{% endblock %}
+{% block body %}
+<div class="row head">
+  <div><h1>Records</h1><p class="muted">Every meal, plate photo and alert stored on this computer.</p></div>
+  <div class="live"><span class="pulse"></span>Live · updated <span id="updated">{{ rec.updated }}</span></div>
+</div>
+{% set f = rec.filters %}
+<form class="filters" method="get" id="filters">
+  {% if rec.residents|length > 1 %}<select name="resident"><option value="">Everyone</option>{% for r in rec.residents %}<option value="{{ r.id }}" {{ 'selected' if f.resident == r.id|string }}>{{ r.name }}</option>{% endfor %}</select>{% endif %}
+  <select name="source"><option value="">Any source</option>{% for s in rec.sources %}<option {{ 'selected' if f.source == s }}>{{ s }}</option>{% endfor %}</select>
+  <input name="q" value="{{ f.q }}" placeholder="Search meals, e.g. dal">
+  <label>From <input type="date" name="from" value="{{ f['from'] }}"></label>
+  <label>To <input type="date" name="to" value="{{ f.to }}"></label>
+  <button class="btn">Filter</button>
+  <a class="btn ghost" href="{{ url_for('records') }}">Clear</a>
+</form>
+<div id="records">{% include "_records.html" %}</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const box = document.getElementById("records"), upd = document.getElementById("updated");
+  async function refresh() {
+    if (document.hidden) return;
+    try {
+      const r = await fetch("{{ url_for('records_data') }}" + location.search, {cache: "no-store"});
+      if (!r.ok) return;
+      const html = await r.text(), m = html.match(/data-updated="([^"]*)"/);
+      const strip = s => s.replace(/data-updated="[^"]*"/, "");
+      if (strip(html) !== strip(box.innerHTML)) box.innerHTML = html;
+      if (m) upd.textContent = m[1];
+      document.querySelector(".live").classList.remove("stale");
+    } catch (e) { document.querySelector(".live").classList.add("stale"); }
+  }
+  setInterval(refresh, 5000);
+  document.addEventListener("visibilitychange", refresh);
+})();
+</script>
+{% endblock %}

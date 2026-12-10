@@ -1,0 +1,7 @@
+torch
+transformers>=4.47
+sentencepiece
+protobuf
+pillow
+opencv-python-headless>=4.8
+numpy

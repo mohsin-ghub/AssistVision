@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit ' ~ r.name if r else 'Add a person' }} · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('dashboard', rid=r.id) if r else url_for('home') }}">← {{ r.name if r else 'All people' }}</a>
+<h1>{{ 'Edit ' ~ r.name if r else 'Add a person' }}</h1>
+<form method="post" action="{{ action }}" class="form">
+  <label>Name <input name="name" value="{{ r.name if r else '' }}" required></label>
+  <label>Age <input name="age" type="number" value="{{ r.age if r else '' }}"></label>
+  <label>Weight (kg) <input name="weight_kg" type="number" step="any" value="{{ r.weight_kg if r and r.weight_kg is not none else '' }}"></label>
+  <fieldset class="goalset"><legend>Daily goals <span class="muted">(leave blank for the default)</span></legend>
+    <label>Calories (kcal) <input name="kcal_goal" type="number" min="1" step="any" placeholder="1800" value="{{ r.kcal_goal if r and r.kcal_goal is not none else '' }}"></label>
+    <label>Protein (g) <input name="protein_goal" type="number" min="1" step="any" placeholder="1 g per kg body weight, or 50" value="{{ r.protein_goal if r and r.protein_goal is not none else '' }}"></label>
+    <label>Carbs (g) <input name="carbs_goal" type="number" min="1" step="any" placeholder="225" value="{{ r.carbs_goal if r and r.carbs_goal is not none else '' }}"></label>
+    <label>Fat (g) <input name="fat_goal" type="number" min="1" step="any" placeholder="60" value="{{ r.fat_goal if r and r.fat_goal is not none else '' }}"></label>
+  </fieldset>
+  <label>Notes <textarea name="notes">{{ r.notes if r else '' }}</textarea></label>
+  <label>Low-intake threshold (%) <input name="low_pct" type="number" min="1" max="100" step="any" value="{{ r.low_pct if r else 50 }}"></label>
+  <label>Meals in a row <input name="streak" type="number" min="1" max="10" value="{{ r.streak if r else 3 }}"></label>
+  <button class="btn">Save person</button>
+</form>
+{% if r %}
+<section>
+  <h3>Contacts</h3>
+  {% if contacts %}
+  <table class="list"><tbody>{% for c in contacts %}
+    <tr><td>{{ c.name }}</td><td>{{ c.role }}</td><td>{{ c.reach }}</td><td><form method="post" action="{{ url_for('resident_contact_delete', rid=r.id, cid=c.id) }}"><button class="btn danger">Remove</button></form></td></tr>
+  {% endfor %}</tbody></table>
+  {% endif %}
+  <form method="post" action="{{ url_for('resident_contact_add', rid=r.id) }}" class="form">
+    <label>Name <input name="name" required></label>
+    <label>Role <select name="role"><option value="family">Family</option><option value="doctor">Doctor</option></select></label>
+    <label>Reach <input name="reach"></label>
+    <button class="btn">Add contact</button>
+  </form>
+</section>
+<section>
+  <h3>Delete person</h3>
+  <form method="post" action="{{ url_for('resident_delete', rid=r.id) }}" onsubmit='return confirm({{ ("Delete " ~ r.name ~ " and their meal records?")|tojson }})'>
+    <button class="btn danger">Delete person</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

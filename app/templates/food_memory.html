@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Remembered foods · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('dashboard', rid=r.id) }}">← Dashboard</a>
+<h1>Remembered foods</h1>
+<p class="muted">{{ r.name }}</p>
+{% for ref in references %}
+<div class="row panel">
+  <a href="{{ url_for('capture_detail', meal_id=ref.capture_id) }}">{{ ref.food_name }} · {{ ref.confirmed_at|dshort }}</a>
+  <form method="post"><button class="btn ghost" name="capture_id" value="{{ ref.capture_id }}">Remove reference</button></form>
+</div>
+{% else %}<p>No food photos have been remembered.</p>{% endfor %}
+{% endblock %}

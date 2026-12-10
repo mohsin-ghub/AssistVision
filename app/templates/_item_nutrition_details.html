@@ -1,0 +1,9 @@
+{% if item.micronutrients or item.nutrition_source %}
+<details class="small muted">
+  <summary>Nutrition details</summary>
+  {% if item.nutrition_source %}<div>{{ item.nutrition_source }}</div>{% endif %}
+  {% for nutrient in item.micronutrients %}
+    <div>{{ nutrient.name }} {{ '%g'|format(nutrient.value) ~ ' ' ~ nutrient.unit if nutrient.value is not none else '–' }}</div>
+  {% endfor %}
+</details>
+{% endif %}

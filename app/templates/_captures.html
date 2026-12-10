@@ -1,0 +1,33 @@
+{% if captures %}
+<table class="list captures">
+  <thead><tr><th>Meal</th><th>Resident</th><th>Served</th><th>Leftovers (optional)</th><th></th></tr></thead>
+  <tbody>
+  {% for m in captures %}
+  <tr>
+    <td><a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}"><strong>{{ m.meal_id }}</strong></a>{% if m.label %}<div class="muted">{{ m.label }}</div>{% endif %}
+      {% if m.analysis and m.analysis.foods %}<div class="foods">{% for f in m.analysis.foods %}<span class="food">{{ f.name }}{% if f.score is not none %} {{ (f.score * 100)|round|int }}%{% endif %}</span>{% endfor %}</div>{% endif %}</td>
+    <td>{{ m.resident or 'Unassigned' }}</td>
+    {% for ph in ('served', 'cleared') %}{% set c = m[ph] %}
+    <td>{% if c %}<div class="shot">{% if c.thumb %}<img src="{{ c.thumb }}" alt="">{% endif %}<div><div>{{ c.created|hm }}, {{ c.created|dshort }}</div><div class="muted">{{ c.frames }} frames · {{ c.source }}</div></div></div>
+        {% else %}<span class="muted">{{ 'Optional' if ph == 'cleared' else '–' }}</span>{% endif %}</td>
+    {% endfor %}
+    <td class="num">
+      {% if m.analysis and m.analysis.status == 'identifying' %}<span class="muted">identifying…</span>
+      {% elif m.analysis and m.analysis.status == 'analysing' %}<span class="muted">analysing…</span>
+      {% elif m.analysis and m.analysis.method == 'manual' %}<span class="muted">Recorded manually</span>
+      {% elif m.analysis and m.analysis.status == 'done' %}{{ m.analysis.eaten_pct|pct }} eaten
+      {% elif m.analysis and m.analysis.error %}<span class="muted">{{ m.analysis.error }}</span>
+      {% elif m.analysis and m.analysis.status == 'confirmation_required' %}<span class="muted">Review foods and quantities</span>
+      {% elif m.analysis and m.analysis.status == 'weight_required' %}<span class="muted">Weight needed</span>
+      {% elif m.analysis and m.analysis.status == 'identified' %}<span class="muted">Foods identified</span>
+      {% endif %}
+      <a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}">View</a>
+      {% if m.served and not m.served.served_empty %}
+      <a href="{{ url_for('capture_detail', meal_id=m.meal_id, edit=1, _anchor='food-editor') }}">Edit foods</a>
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">No captures saved yet. Take a served burst above.</p>{% endif %}

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit meal foods' if capture else 'Add meal' }} · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('capture_detail', meal_id=capture.meal_id) if capture else url_for('dashboard', rid=r.id, day=served_at[:10]) }}">← {{ 'Capture' if capture else 'Dashboard' }}</a>
+<h1>{{ 'Edit meal foods' if capture else 'Add meal' }}</h1>
+<p class="muted">{{ r.name }}{% if capture %} · {{ capture.meal_id }}{% endif %}</p>
+<section class="panel">{% include "_meal_editor.html" %}</section>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='manual_meal.js') }}" defer></script>
+{% endblock %}
