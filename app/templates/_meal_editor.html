@@ -11,11 +11,11 @@
     </div>
     {% if capture %}
     {% if meal %}<p>Weight changes are optional for existing foods. New items need a consumed weight or both measured weights.</p>
-    {% elif capture.source == 'esp32-button' %}<p>Enter the consumed weight or both served and remaining weights. Any served weight estimated from the photo is labeled below.</p>
+    {% elif capture.source == 'esp32-button' %}<p>Change the food or served weight to update the served estimate. To record intake, enter the consumed weight or both measured weights.</p>
     {% else %}<p>The app tries to estimate weight from the photo first. If it cannot, it fills in the food's typical serving when the catalog provides one. You can edit either value.</p>{% endif %}
     {% if review.get('estimate', {}).get('status') == 'estimated' %}
     <label><input type="checkbox" name="use_image_portion" value="yes" data-remaining="{{ review.estimate.remaining_pct }}">
-      Use the photo estimate for one food. Enter its served weight and leave the other weights blank.</label>
+      Use the photo estimate for one food. Enter its {{ 'measured ' if capture.source == 'esp32-button' else '' }}served weight and leave the other weights blank.</label>
     {% endif %}
     {% endif %}
     <div id="mealItems"></div>
@@ -37,8 +37,12 @@
     {% endif %}
     <div><button class="btn" type="submit">{{ 'Confirm and save meal nutrition' if capture else 'Save meal' }}</button></div>
     {% if capture and not meal %}
+    {% if capture.source == 'esp32-button' %}
+    <div><button class="btn ghost" type="submit" name="save_draft" value="yes" formnovalidate>Save served estimate</button></div>
+    {% else %}
     <div><button class="btn ghost" type="submit" name="save_draft" value="yes" formnovalidate>Save photo and foods for later</button></div>
     <p class="muted small">Saves a draft you can reopen from Captures. Nutrition is logged when you confirm the meal.</p>
+    {% endif %}
     {% endif %}
     <p id="mealError" role="alert"></p>
 </form>

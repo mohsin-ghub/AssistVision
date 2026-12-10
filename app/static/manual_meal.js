@@ -18,9 +18,9 @@
 
   const noPhotoWeight = "Photo weight unavailable. Enter a measured weight.";
   const typicalServing = food => {
-    const grams = buttonCapture ? null : food?.serving_g ?? food?.estimated_serving_g;
+    const grams = food?.serving_g ?? food?.estimated_serving_g;
     return grams > 0
-      ? {grams, method: "serving", label: "Typical serving from the food catalog."}
+      ? {grams, method: "serving", label: buttonCapture ? "Estimated from the standard serving." : "Typical serving from the food catalog."}
       : {grams: "", method: "", label: noPhotoWeight};
   };
   const photoWeightLabels = new Map([
@@ -128,9 +128,9 @@
     grams.value = initial.grams ?? (previewUrl ? "" : existing?.serving_g ?? "");
     if (served) served.value = initial.served_g ?? "";
     if (remaining) remaining.value = initial.remaining_g ?? "";
-    if (buttonCapture && basis && photoWeightLabels.has(initial.method)) {
+    if (buttonCapture && basis && (initial.method === "serving" || photoWeightLabels.has(initial.method))) {
       basis.value = initial.method;
-      portionSource.textContent = photoWeightLabels.get(initial.method);
+      portionSource.textContent = initial.method === "serving" ? "Estimated from the standard serving." : photoWeightLabels.get(initial.method);
     }
     if (!existing && initial.name) query.value = initial.name;
 
@@ -234,7 +234,7 @@
     });
     for (const input of [grams, served, remaining].filter(Boolean)) input.addEventListener("input", () => {
       revision++;
-      if (basis) {
+      if (basis && (!buttonCapture || input === served)) {
         basis.value = "";
         portionSource.textContent = "";
       }

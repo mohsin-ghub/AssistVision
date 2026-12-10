@@ -68,6 +68,7 @@ CAMERA_NETWORKS = tuple(IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0
 CAMERA_TIMEOUT = 5
 CAMERA_JPEG_LIMIT = 4 * 1024 * 1024
 CAMERA_JPEG_PIXEL_LIMIT = 12_000_000
+SERVED_WEIGHT_ESTIMATES = {"serving", "mat", "plate", "overhead marker", "apple marker"}
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS residents (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, notes TEXT,
@@ -663,6 +664,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         }
         day_meals = [meal for meal in day_meals if meal["capture_id"] not in incomplete]
         pending_count = len(pending_review_captures(captures.values()))
+        served_estimates = [capture for capture in captures.values()
+                            if has_served_estimate(capture)
+                            and capture["served"]["created"][:10] == selected.isoformat()]
         all_items = [item for meal in day_meals for item in meal["items"]]
         def measured(meal):
             return (meal["source"] != "camera" or meal["left_g"] > 0
@@ -688,6 +692,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     for key, label, unit in (("kcal", "Calories", "kcal"), ("protein_g", "Protein", "g"),
                                              ("carbs_g", "Carbs", "g"), ("fat_g", "Fat", "g"))]
         return {"day": selected.isoformat(), "meals": day_meals, "pending_count": pending_count,
+                "served_estimates": served_estimates,
                 "totals": totals_day, "progress": progress,
                 "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
 
@@ -702,9 +707,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         response.headers["X-Pending-Review-Count"] = str(day_data["pending_count"])
         return response
 
+    def has_served_estimate(capture):
+        served = capture.get("served")
+        return (served and not served["served_empty"] and served["recorded_source"] is None
+                and (capture.get("analysis") or {}).get("status") == "served_estimate")
+
     def pending_review_captures(captures):
         return [capture for capture in captures
                 if (served := capture.get("served")) and not served["served_empty"]
+                and not has_served_estimate(capture)
                 and (served["recorded_source"] is None or served["recorded_incomplete"])]
 
     @app.get("/r/<int:rid>/pending-review")
@@ -1081,6 +1092,63 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         grouped = {name: grams for name, grams in grouped.items() if math.isfinite(grams) and grams > 0}
         return catalog, names, grouped, method
 
+    def serving_weight(food):
+        return next((weight for weight in (food.get("serving_g"), food.get("estimated_serving_g"))
+                     if weight is not None and math.isfinite(weight) and weight > 0), None)
+
+    def button_served_item(food, grams, basis):
+        if grams is None:
+            grams = serving_weight(food)
+            if grams is None and food["id"].startswith("legacy:") and os.path.isfile(app.config["INDB"]):
+                name = food["name"].casefold()
+                candidates = {serving_weight(entry) for entry in meal_catalog.indb_catalog(app.config["INDB"])
+                              if name in (entry["name"].casefold(), entry["alias"].casefold())}
+                candidates.discard(None)
+                if len(candidates) == 1:
+                    grams = candidates.pop()
+            basis = "serving" if grams is not None else None
+        if grams is None:
+            return dict(name=food["name"], food_id=food["id"], grams=None, quantity=None, eaten_pct=None,
+                        kcal=None, protein_g=None, carbs_g=None, fat_g=None)
+        return dict(meal_catalog.portion(food, grams), quantity=basis, eaten_pct=None)
+
+    def save_button_estimate(meal_id, foods, items):
+        complete = all(item["grams"] is not None for item in items)
+        save_analysis(meal_id, "identified", foods=foods, items=items,
+                      method="served_estimate" if complete else "unavailable",
+                      needs_confirmation=not complete, commit=False)
+
+    def reconcile_button_estimates():
+        d = db()
+        with d:
+            d.execute("BEGIN IMMEDIATE")
+            jobs = d.execute(
+                """SELECT a.meal_id, a.foods, a.items
+                   FROM analyses a JOIN esp32_upload_jobs j ON j.capture_id = a.meal_id
+                   JOIN captures c ON c.meal_id = a.meal_id AND c.phase = 'served'
+                   JOIN residents r ON r.id = c.resident_id AND r.id = j.resident_id
+                   LEFT JOIN capture_reviews cr ON cr.meal_id = a.meal_id
+                   LEFT JOIN meals m ON m.capture_id = a.meal_id
+                   WHERE j.status = 'done' AND c.source = ? AND a.status = 'identified'
+                     AND a.method = 'unavailable' AND a.needs_confirmation = 1
+                     AND m.id IS NULL AND coalesce(cr.served_empty, 0) = 0
+                     AND coalesce(cr.draft, '[]') = '[]'""", (esp32_queue.SOURCE,),
+            ).fetchall()
+            if not jobs:
+                return
+            catalog = {f["id"]: f for f in meal_catalog.legacy_catalog(load_foods(app.config["FOODS"]))}
+            for row in jobs:
+                foods, previous = json.loads(row["foods"] or "[]"), json.loads(row["items"] or "[]")
+                if not foods or len(foods) != len(previous):
+                    continue
+                food_ids = ["legacy:" + item["name"].casefold() for item in previous]
+                if any(food_id not in catalog for food_id in food_ids):
+                    continue
+                items = [button_served_item(catalog[food_id], item["grams"], item["quantity"])
+                         for food_id, item in zip(food_ids, previous)]
+                if all(item["grams"] is not None for item in items):
+                    save_button_estimate(row["meal_id"], foods, items)
+
     def analyse_served(meal_id, image, foods, food_id, plate_items, previous_items=None):
         catalog, names, grouped, method = served_weights(image, foods, food_id, plate_items)
         items = []
@@ -1357,7 +1425,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     def process_button_upload(job):
         meal_id = job["capture_id"]
-        jpeg = size = error = method = None
+        jpeg = size = error = None
         foods, personalized, items = [], [], []
         status = "identified"
         try:
@@ -1375,17 +1443,17 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 foods, uncertain, personalized, diagnostics, count = recognize_foods(
                     meal_id, image, food_id, job["resident_id"],
                 )
-                log_recognition(meal_id, esp32_queue.SOURCE, image, food_id, foods, True, diagnostics, count)
                 if foods and not uncertain:
-                    method = "unavailable"  # Existing review state for missing weight information.
                     catalog, names, weights, basis = served_weights(image, foods, food_id, plate_items)
-                    for name in names:
+                    entries = meal_catalog.legacy_catalog(catalog[name.casefold()] for name in names)
+                    for name, entry in zip(names, entries):
                         key = name.casefold()
                         grams = nutrition(catalog[key], weights[key])["grams"] if key in weights else None
-                        items.append(dict(name=name, grams=grams, quantity=basis if grams is not None else None,
-                                          eaten_pct=None, kcal=None, carbs_g=None, fat_g=None, protein_g=None))
+                        items.append(button_served_item(entry, grams, basis))
                 elif not foods:
                     error = "No food identified. Review the saved photo."
+                pending = not items or any(item["grams"] is None for item in items)
+                log_recognition(meal_id, esp32_queue.SOURCE, image, food_id, foods, pending, diagnostics, count)
         except Exception as exc:
             app.logger.exception("Button capture analysis failed for %s", meal_id)
             status, error = "error", str(exc) or type(exc).__name__
@@ -1399,8 +1467,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     or db().execute("SELECT 1 FROM meals WHERE capture_id = ?", (meal_id,)).fetchone()):
                 return
             review_set(meal_id, suggestions=personalized)
-            save_analysis(meal_id, status, foods=foods, items=items, method=method, error=error,
-                          needs_confirmation=True, commit=False)
+            if status == "identified" and items:
+                save_button_estimate(meal_id, foods, items)
+            else:
+                save_analysis(meal_id, status, foods=foods, error=error, needs_confirmation=True, commit=False)
 
         # A no-match result is a completed review item. Runtime or model failures can be retried.
         failure = error if status in {"error", "unavailable"} else None
@@ -1414,9 +1484,13 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     worker_thread = None
 
     def run_button_worker():
+        estimates_reconciled = False
         while not worker_stop.is_set():
             try:
                 with app.app_context():
+                    if not estimates_reconciled:
+                        reconcile_button_estimates()
+                        estimates_reconciled = True
                     job = claim_esp32_upload()
                     if job is not None:
                         with esp32_queue.keep_lease(app, job):
@@ -1475,7 +1549,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             elif c["analysis_status"] is not None:
                 status = c["analysis_status"]
                 method = c["analysis_method"]
-                if status == "identified" and c["needs_confirmation"]:
+                if status == "identified" and method == "served_estimate":
+                    status = "served_estimate"
+                elif status == "identified" and c["needs_confirmation"]:
                     status = "weight_required" if method == "unavailable" else "confirmation_required"
                 m["analysis"] = {"updated": c["analysis_updated"],
                                  "status": status,
@@ -1485,6 +1561,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                  "protein_g": c["analysis_protein_g"], "kcal": c["analysis_kcal"],
                                  "carbs_g": c["analysis_carbs_g"], "fat_g": c["analysis_fat_g"],
                                  "grams": c["analysis_grams"], "error": c["analysis_error"]}
+                if status == "served_estimate":
+                    for key in ("grams", "kcal", "protein_g", "carbs_g", "fat_g"):
+                        m["analysis"][key] = meal_catalog.total(m["analysis"]["items"], key)
             m["resident"] = m["resident"] or c["resident"]
             m["resident_id"] = m["resident_id"] or c["owner_id"]
             m["label"] = m["label"] or c["label"]
@@ -1592,7 +1671,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 initial = [{"id": food_id} for food_id in dict.fromkeys(exact[name] for name in named_foods)]
         if capture and not meal and not initial:
             analysis = analysis_data(capture["meal_id"]) or {}
-            if analysis.get("status") == "identified" and analysis.get("method") == "unavailable":
+            if analysis.get("status") == "identified" and analysis.get("method") in ("unavailable", "served_estimate"):
                 estimates = ({item["name"].casefold(): item for item in analysis.get("items") or []}
                              if capture["source"] == esp32_queue.SOURCE else {})
                 for food in analysis["foods"]:
@@ -1641,6 +1720,19 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             raise ValueError("Choose the foods served before saving them for later.")
                         draft = [{"id": food_id, "served_g": meal_catalog.number(weight, "Served weight")}
                                  for food_id, weight in zip(food_ids, amounts)]
+                        if capture["source"] == esp32_queue.SOURCE:
+                            bases = request.form.getlist("portion_basis") or [""] * len(draft)
+                            if len(bases) != len(draft):
+                                raise ValueError("Enter quantities separately for each food.")
+                            served_items = [
+                                button_served_item(by_id[row["id"]], row["served_g"],
+                                                   basis if basis in SERVED_WEIGHT_ESTIMATES else "manual")
+                                for row, basis in zip(draft, bases)
+                            ]
+                            draft = [dict(id=item["food_id"], served_g=item["grams"], method=item["quantity"])
+                                     for item in served_items]
+                            save_button_estimate(meal_id, [{"name": item["name"], "score": None}
+                                                          for item in served_items], served_items)
                         review_set(meal_id, draft=draft)
                         d.execute("UPDATE captures SET resident_id = coalesce(resident_id, ?), label = ? WHERE meal_id = ?",
                                   (rid, request.form.get("label", "").strip() or capture["label"], meal_id))
@@ -1663,7 +1755,19 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                 or any(item_id not in current_weights for item_id in used_ids)):
                             raise ValueError("This meal has changed. Reopen the entry and try again.")
                         saved = [current_weights.get(item_id) for item_id in item_ids]
+                    if capture and not linked and capture["source"] == esp32_queue.SOURCE:
+                        bases = request.form.getlist("portion_basis")
+                        consumed = request.form.getlist("grams")
+                        if any(
+                            basis in SERVED_WEIGHT_ESTIMATES and (index >= len(consumed) or not consumed[index].strip())
+                            for index, basis in enumerate(bases)
+                        ):
+                            raise ValueError("Enter consumed weight, or replace the served estimate with a measured weight.")
                     items, portions = manual_items(request.form, by_id, review, saved)
+                    if capture and capture["source"] == esp32_queue.SOURCE:
+                        for part, basis in zip(portions, request.form.getlist("portion_basis")):
+                            if part["served_g"] is not None and basis in SERVED_WEIGHT_ESTIMATES:
+                                part["served_basis"] = basis
                     remember = request.form.get("remember_food") == "yes"
                     if remember and (not capture or len(items) != 1):
                         raise ValueError("Only a photo confirmed to show one food can be remembered.")
@@ -1705,6 +1809,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             for old, part in zip(previous, portions):
                                 if all(old[key] == part[key] for key in ("served_g", "remaining_g", "consumed_g")):
                                     part["method"] = old["method"]
+                                    if old.get("served_basis"):
+                                        part.setdefault("served_basis", old["served_basis"])
                         for item, part in zip(items, portions):
                             item["quantity"] = part["method"]
                         review_set(meal_id, portions=portions, draft=[])

@@ -1,5 +1,21 @@
 # AssistVision project status
 
+## Task 8.4 · Estimated served nutrition for button captures
+
+- The project owner confirmed that physical button uploads processed successfully both with the dashboard open and with all browser tabs closed. The two confident apple captures initially entered quantity review because the photos gave no usable weights.
+- Confident button captures now use a supported photo portion estimate when available, then a valid standard serving from the food catalog or an exact food match in the nutrition database. The dashboard lists estimated served nutrition separately from confirmed intake. Missing servings and uncertain or unidentified food remain in Pending Review.
+- The existing meal editor can correct the food or served weight and recalculate served nutrition. Intake is saved separately when the user enters the amount consumed or provides the required measured quantities. Neither the serving fallback nor a photo estimate fills in consumed weight.
+- The two existing apple captures were updated in place to show 150 g and 78 kcal of estimated served nutrition each. Their capture IDs and original JPEGs were preserved. The original uncertain captures remain in Pending Review, and the live nutrition records were unchanged.
+- The offline suite passed 117 tests and 16 subtests, with one existing experiment warning. An isolated Chrome run verified that the existing dashboard refresh shows served estimates automatically, correcting food and weight updates the same card, and confirming actual intake replaces it with one meal entry.
+
+## Task 8.4 · Dashboard and hardware integration verification
+
+- The Task 8.3 implementation was committed separately as `f9a11a5` on `feature/automatic-food-recognition`. Flask was started on port 5000 with `ESP32_RESIDENT_ID=1` and local model inference. The two previously queued physical JPEGs were processed automatically without opening Capture. Both ranked apple first at low scores of roughly 4.65×10⁻⁷ and 4.21×10⁻⁷ and appeared in resident 1’s Pending Review for food confirmation.
+- The two original JPEGs match the bytes served from their capture entries. Each upload has exactly one served capture and one analysis. Both entries, including their analysis timestamps and image hashes, survived another Flask restart without being processed again. Neither produced a meal or nutrition record.
+- Two additional live button uploads produced 6,451- and 5,779-byte JPEGs at 320×240. Each processed once for resident 1 and appeared in Pending Review as apple with quantities needed. Both image copies match their inbox originals. All four hardware uploads have one capture apiece and no linked nutrition entries.
+- An isolated Chrome test verified the dashboard’s existing automatic refresh, background processing with the dashboard closed, the quantity-needed, food-confirmation and recognition-error states, the failed-photo thumbnail and retry control, and manual food and weight correction. The editor left consumption blank for an estimated serving. Nutrition appeared only after the review supplied quantities. Tests used a temporary database for all manual meal saves.
+- The offline regression suite passed 113 tests and 16 subtests, with one existing experiment warning. The feature branch remains separate from `main`.
+
 ## Task 8.3 · Background recognition for physical ESP32-CAM captures
 
 - The normal Flask launch runs a local worker that processes one assigned button upload at a time. HTTP 201 still acknowledges the saved original JPEG before inference. The worker renews its SQLite lease and publishes the result and queue state together. After an interruption, an expired lease can be reclaimed using the same capture ID.

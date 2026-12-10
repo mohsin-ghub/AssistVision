@@ -368,9 +368,9 @@ def button_receiver(receiver):
     return app, inbox
 
 
-@pytest.mark.parametrize("area, expected_grams", [(60, 90), (None, None)])
+@pytest.mark.parametrize("area, expected_grams, expected_kcal, basis", [(60, 90, 47, "mat"), (None, 150, 78, "serving")])
 def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
-    receiver, jpeg, monkeypatch, area, expected_grams,
+    receiver, jpeg, monkeypatch, area, expected_grams, expected_kcal, basis,
 ):
     app, inbox = button_receiver(receiver)
     stub_button_recognition(monkeypatch, area=area)
@@ -382,33 +382,141 @@ def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
         path = "/capture/m/" + job["capture_id"]
         client = app.test_client()
         dashboard = client.get("/r/2/data")
-        assert dashboard.headers["X-Pending-Review-Count"] == "1"
+        assert dashboard.headers["X-Pending-Review-Count"] == "0"
         assert client.get("/r/1/data").headers["X-Pending-Review-Count"] == "0"
-        assert "Quantities Needed" in client.get("/r/2/pending-review").text
+        assert "Estimated served nutrition" in dashboard.text
+        assert "Consumption unconfirmed" in dashboard.text
+        assert f"{expected_kcal} kcal served (estimated)" in dashboard.text
+        assert ("standard serving estimate" if basis == "serving" else "photo portion estimate") in dashboard.text
+        assert job["capture_id"] not in client.get("/r/2/pending-review").text
         [entry] = client.get("/api/captures").json
         assert entry["analysis"]["foods"][0]["name"] == "apple"
-        assert entry["analysis"]["status"] == "weight_required"
+        assert entry["analysis"]["status"] == "served_estimate"
         assert entry["analysis"]["items"][0]["grams"] == expected_grams
+        assert entry["analysis"]["items"][0]["quantity"] == basis
         assert entry["analysis"]["items"][0]["eaten_pct"] is None
-        assert entry["analysis"]["kcal"] is None
+        assert entry["analysis"]["kcal"] == pytest.approx(expected_grams * 0.52)
         assert client.get(entry["served"]["thumb"]).data == jpeg
         assert (inbox / accepted.json["filename"]).read_bytes() == jpeg
         page = client.get(path)
         assert "data-button-capture" in page.text
         assert client.post(path + "/manual", data={"food_id": "legacy:apple", "served_weight": "90"}).status_code == 400
+        inferred = client.post(path + "/manual", data={
+            "food_id": "legacy:apple", "served_weight": str(expected_grams), "remaining_weight": "40",
+            "portion_basis": basis,
+        })
+        assert inferred.status_code == 400
+        assert "replace the served estimate" in inferred.json["error"]
         with app.app_context():
             assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == 0
+        assert client.post(path + "/manual", data={
+            "food_id": "legacy:apple", "served_weight": str(expected_grams), "grams": "50", "portion_basis": basis,
+        }).status_code == 200
+        detail = client.get(path).text
+        assert ("standard serving estimate" if basis == "serving" else "photo portion estimate") in detail
         assert client.post(path + "/manual", data={
             "food_id": "legacy:apple", "served_weight": "90", "remaining_weight": "40",
         }).status_code == 200
         with app.app_context():
+            assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == 1
             meal = app.db().execute("SELECT resident_id, served_g, left_g, source FROM meals").fetchone()
             assert tuple(meal) == (2, 90.0, 40.0, "manual")
             item = app.db().execute("SELECT grams, kcal FROM meal_items").fetchone()
             assert tuple(item) == (50.0, 26.0)
         assert client.get("/r/2/data").headers["X-Pending-Review-Count"] == "0"
+        assert "Consumption unconfirmed" not in client.get("/r/2/data").text
     finally:
         app.stop_esp32_worker()
+
+
+@pytest.mark.parametrize("has_database_serving", [True, False])
+def test_missing_catalog_serving_uses_database_or_requires_quantity_review(
+    receiver, jpeg, monkeypatch, tmp_path, has_database_serving,
+):
+    app, _inbox = button_receiver(receiver)
+    stub_button_recognition(monkeypatch)
+    catalog = tmp_path / "foods.csv"
+    catalog.write_text(Path(app.config["FOODS"]).read_text(encoding="utf-8").replace("apple,150,", "apple,0,"),
+                       encoding="utf-8")
+    app.config.update(FOODS=str(catalog), INDB=str(tmp_path / "indb.csv"))
+    if has_database_serving:
+        Path(app.config["INDB"]).touch()
+        monkeypatch.setattr("meal_catalog.indb_catalog", lambda path: [{
+            "id": "indb:a", "name": "Apple", "alias": "apple", "estimated_serving_g": 125,
+        }])
+    assert upload(app, jpeg).status_code == 201
+    app.start_esp32_worker()
+    try:
+        [job] = wait_for_jobs(app, ["done"])
+        client = app.test_client()
+        [entry] = client.get("/api/captures").json
+        assert entry["analysis"]["items"][0]["grams"] == (125 if has_database_serving else None)
+        assert entry["analysis"]["status"] == ("served_estimate" if has_database_serving else "weight_required")
+        assert entry["analysis"]["eaten_pct"] is None
+        assert (job["capture_id"] in client.get("/r/2/pending-review").text) is not has_database_serving
+    finally:
+        app.stop_esp32_worker()
+
+
+def test_button_served_food_and_weight_correction_recalculates_without_recording_intake(receiver, jpeg, monkeypatch):
+    app, _inbox = button_receiver(receiver)
+    stub_button_recognition(monkeypatch)
+    app.start_esp32_worker()
+    try:
+        assert upload(app, jpeg).status_code == 201
+        [job] = wait_for_jobs(app, ["done"])
+        client = app.test_client()
+        path = "/capture/m/" + job["capture_id"] + "/manual"
+        assert client.post(path, data={"food_id": "legacy:banana", "served_weight": "100",
+                                       "save_draft": "yes"}).status_code == 200
+        [entry] = client.get("/api/captures").json
+        assert entry["analysis"]["status"] == "served_estimate"
+        assert entry["analysis"]["items"][0]["food_id"] == "legacy:banana"
+        assert entry["analysis"]["items"][0]["grams"] == 100
+        assert entry["analysis"]["kcal"] == 89
+        assert entry["analysis"]["eaten_pct"] is None
+        dashboard = client.get("/r/2/data").text
+        assert "Banana" in dashboard and "89 kcal served (estimated)" in dashboard
+        assert "Apple" not in dashboard
+        with app.app_context():
+            assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == 0
+            assert app.db().execute("SELECT count(*) FROM captures").fetchone()[0] == 1
+    finally:
+        app.stop_esp32_worker()
+
+
+def test_previously_completed_confident_job_is_reconciled_without_reprocessing(receiver, jpeg, monkeypatch):
+    import json
+
+    app, _inbox = button_receiver(receiver)
+    stub_button_recognition(monkeypatch)
+    assert upload(app, jpeg).status_code == 201
+    app.start_esp32_worker()
+    [job] = wait_for_jobs(app, ["done"])
+    app.stop_esp32_worker()
+    with app.app_context(), app.db() as db:
+        capture = db.execute("SELECT id FROM captures").fetchone()[0]
+        old_items = json.dumps([dict(name="apple", grams=None, quantity=None)])
+        db.execute("""UPDATE analyses SET method = 'unavailable', needs_confirmation = 1, items = ?
+                      WHERE meal_id = ?""", (old_items, job["capture_id"]))
+    restarted = create_app(db_path=app.config["DB"], meals_root=app.config["MEALS"], start_esp32_worker=True)
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with restarted.app_context():
+                if restarted.db().execute("SELECT method FROM analyses").fetchone()[0] == "served_estimate":
+                    break
+            time.sleep(0.03)
+        else:
+            pytest.fail("Previous completed job was not reconciled")
+        with restarted.app_context():
+            db = restarted.db()
+            assert [tuple(row) for row in db.execute("SELECT id FROM captures")] == [(capture,)]
+            assert db.execute("SELECT count(*) FROM meals").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM esp32_upload_jobs WHERE status = 'done'").fetchone()[0] == 1
+        assert "78 kcal served (estimated)" in restarted.test_client().get("/r/2/data").text
+    finally:
+        restarted.stop_esp32_worker()
 
 
 def test_worker_processes_multiple_uploads_sequentially_without_delaying_http(receiver, jpeg, monkeypatch):
