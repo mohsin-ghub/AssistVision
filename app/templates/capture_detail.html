@@ -54,6 +54,7 @@ Stored in <code>{{ c.folder }}</code></p>
   {% if review.get('draft') %}<p role="status">The photo and your food choices are saved. Return here when you have the quantities.</p>{% endif %}
   {% if request.args.get('memory') %}<p role="status">{{ request.args.get('memory') }}</p>{% endif %}
   {% if remembered %}<p>Remembered food photo for {{ remembered.food_name }}.</p>{% endif %}
+  {% if request.args.get('retry') %}<p role="status">Retry requested. Refresh to see the result.</p>{% endif %}
   {% if review.get('suggestions') and not review.get('served_empty') %}
     <div><p>Personalized suggestions from confirmed photos. Check the food before saving.</p>
       {% for food in review.suggestions %}<span class="food">{{ food.name }} · similarity {{ '%.2f'|format(food.similarity) }}</span>{% endfor %}
@@ -74,7 +75,9 @@ Stored in <code>{{ c.folder }}</code></p>
     <p>Confirm the food before saving nutrition. Search the catalog below to correct or add foods.</p>
     {% if m.analysis.error %}<p class="muted">{{ m.analysis.error }}</p>{% endif %}
     {% elif m.analysis.status == 'weight_required' %}
-    <p>This capture is waiting for a weight. Use the serving shown below or analyse the photo again.</p>
+    {% if m.served.source == 'esp32-button' %}
+    <p>Food identified. Confirm the quantities below before saving nutrition.</p>
+    {% else %}<p>This capture is waiting for a weight. Use the serving shown below or analyse the photo again.</p>{% endif %}
     {% elif m.analysis.status == 'analysing' %}<p class="muted">Updating intake from leftovers…</p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>
     {% elif m.analysis.status == 'done' %}<p class="muted">{{ 'Foods and consumed weights entered manually.' if m.analysis.method == 'manual' else 'Analysis complete.' }}</p>{% endif %}
@@ -139,7 +142,11 @@ Stored in <code>{{ c.folder }}</code></p>
     </div>
   {% endif %}
   <div class="row">
-    {% if not meal or meal.source not in ('scale', 'manual') %}
+    {% if m.served and m.served.source == 'esp32-button' %}
+      {% if not meal and m.resident_id and m.analysis and m.analysis.status in ('error', 'unavailable') %}
+      <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn ghost">Retry recognition</button></form>
+      {% endif %}
+    {% elif not meal or meal.source not in ('scale', 'manual') %}
     <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn ghost">Analyse again</button></form>
     {% endif %}
     {% if meal %}<form method="post" action="{{ url_for('capture_unrecord', meal_id=m.meal_id) }}"

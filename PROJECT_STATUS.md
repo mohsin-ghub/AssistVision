@@ -1,5 +1,13 @@
 # AssistVision project status
 
+## Task 8.3 · Background recognition for physical ESP32-CAM captures
+
+- The normal Flask launch runs a local worker that processes one assigned button upload at a time. HTTP 201 still acknowledges the saved original JPEG before inference. The worker renews its SQLite lease and publishes the result and queue state together. After an interruption, an expired lease can be reclaimed using the same capture ID.
+- The worker uses the existing SigLIP recognizer, food catalog, and photo portion estimators. It saves confident identifications with any supported served-weight estimates, and sends uncertain photos and model suggestions to Pending Review. The original inbox file and an exact copy attached to the capture are retained.
+- A served photo supplies no consumption quantity. Button captures use the existing meal editor to confirm nutrition. The editor leaves consumed weight blank and requires the consumed quantity, both served and remaining weights, or explicit use of an available before-and-after estimate. Catalog serving defaults are disabled for this capture source.
+- Failed recognition leaves the capture and error available for review and retry. Jobs awaiting resident assignment remain outside the worker. The dashboard uses its existing refresh mechanism. Station mode, camera resolution, and recognition configuration are unchanged. Further physical testing is deferred to Task 8.4.
+- The full offline regression suite passed 113 tests and 16 subtests, with one existing experiment warning. Two simulated button uploads using saved apple JPEGs also ran through the real cached SigLIP model. One entered quantity review and the other entered food confirmation. Both original JPEGs were preserved, and neither created a nutrition record.
+
 ## Task 8.2 · Physical ESP32-CAM upload registration and queue
 
 - The existing physical-button endpoint still validates and atomically saves the original JPEG under `data/meals/.incoming/esp32/`. HTTP 201 retains the filename, UTC receipt time, and byte count. Each accepted upload gets a unique ID from its filename and a reserved capture ID for later use by the dashboard workflow. Separate button presses get separate IDs even if their JPEG bytes match.

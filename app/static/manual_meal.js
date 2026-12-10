@@ -4,6 +4,7 @@
   const list = $("mealItems");
   const form = $("mealForm");
   const previewUrl = form.dataset.preview;
+  const buttonCapture = form.hasAttribute("data-button-capture");
   const suggested = JSON.parse($("suggestedFoods").textContent)
     .map(name => foods.get("legacy:" + name.toLowerCase())).filter(Boolean);
   const personal = JSON.parse($("personalFoods").textContent).map(id => foods.get(id)).filter(Boolean);
@@ -17,7 +18,7 @@
 
   const noPhotoWeight = "Photo weight unavailable. Enter a measured weight.";
   const typicalServing = food => {
-    const grams = food?.serving_g ?? food?.estimated_serving_g;
+    const grams = buttonCapture ? null : food?.serving_g ?? food?.estimated_serving_g;
     return grams > 0
       ? {grams, method: "serving", label: "Typical serving from the food catalog."}
       : {grams: "", method: "", label: noPhotoWeight};
@@ -127,10 +128,14 @@
     grams.value = initial.grams ?? (previewUrl ? "" : existing?.serving_g ?? "");
     if (served) served.value = initial.served_g ?? "";
     if (remaining) remaining.value = initial.remaining_g ?? "";
+    if (buttonCapture && basis && photoWeightLabels.has(initial.method)) {
+      basis.value = initial.method;
+      portionSource.textContent = photoWeightLabels.get(initial.method);
+    }
     if (!existing && initial.name) query.value = initial.name;
 
     let revision = 0;
-    let followServed = Boolean(served && !itemId?.value && initial.grams == null);
+    let followServed = Boolean(!buttonCapture && served && !itemId?.value && initial.grams == null);
     function syncConsumed() {
       if (!followServed) return;
       grams.value = estimate?.checked || served.value === "" ? "" :
@@ -144,7 +149,7 @@
       syncConsumed();
     };
     row.clearPhotoEstimate = () => {
-      if (photoWeightLabels.has(basis?.value)) {
+      if (!buttonCapture && photoWeightLabels.has(basis?.value)) {
         revision++;
         row.applyEstimate(typicalServing(foods.get(selected)));
       }
@@ -153,7 +158,7 @@
       const token = ++revision;
       const food = foods.get(selected);
       if (!served || !food || itemId?.value) return;
-      followServed = true;
+      followServed = !buttonCapture;
       remaining.value = "";
       if (!food.id.startsWith("legacy:") || list.children.length !== 1) {
         row.applyEstimate(typicalServing(food));

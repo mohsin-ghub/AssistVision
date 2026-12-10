@@ -1,10 +1,11 @@
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from runpy import run_path
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from PIL import Image
@@ -324,3 +325,210 @@ def test_failed_publish_does_not_leave_partial_file(receiver, jpeg, monkeypatch)
     assert response.get_json()["error"] == "The server could not save the JPEG."
     assert not list(inbox.iterdir())
     assert not list(esp32_queue.pending_dir(inbox).iterdir())
+
+
+def stub_button_recognition(monkeypatch, *, score=0.9, area=None, before_scoring=None):
+    import numpy as np
+    import food_id
+    import marker_portion
+    import plate_items
+
+    def scores(images, names, **options):
+        if before_scoring:
+            before_scoring()
+        values = np.zeros((len(images), len(names)), dtype=np.float32)
+        values[:, names.index("apple")] = score
+        values[:, names.index("banana")] = 0.01
+        return values
+
+    monkeypatch.setattr(food_id, "available", lambda: True)
+    monkeypatch.setattr(food_id, "scores", scores)
+    monkeypatch.setattr(marker_portion, "food_footprints", lambda image: None)
+    monkeypatch.setattr("apple_portion.grams_from_marker", lambda image: None)
+    monkeypatch.setattr(plate_items, "items_on_plate",
+                        lambda image, count: [] if area is None else [{"area_cm2": area, "method": "mat"}])
+
+
+def wait_for_jobs(app, statuses, timeout=10):
+    deadline = time.monotonic() + timeout
+    jobs = []
+    while time.monotonic() < deadline:
+        with app.app_context():
+            jobs = app.db().execute("SELECT * FROM esp32_upload_jobs ORDER BY received_at, upload_id").fetchall()
+        if [job["status"] for job in jobs] == statuses:
+            return jobs
+        time.sleep(0.03)
+    pytest.fail(f"Expected {statuses}, got {[job['status'] for job in jobs]}")
+
+
+def button_receiver(receiver):
+    app, inbox = receiver
+    add_residents(app)
+    app.config["ESP32_RESIDENT_ID"] = "2"
+    return app, inbox
+
+
+@pytest.mark.parametrize("area, expected_grams", [(60, 90), (None, None)])
+def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
+    receiver, jpeg, monkeypatch, area, expected_grams,
+):
+    app, inbox = button_receiver(receiver)
+    stub_button_recognition(monkeypatch, area=area)
+    app.start_esp32_worker()
+    try:
+        accepted = upload(app, jpeg)
+        assert accepted.status_code == 201
+        [job] = wait_for_jobs(app, ["done"])
+        path = "/capture/m/" + job["capture_id"]
+        client = app.test_client()
+        dashboard = client.get("/r/2/data")
+        assert dashboard.headers["X-Pending-Review-Count"] == "1"
+        assert client.get("/r/1/data").headers["X-Pending-Review-Count"] == "0"
+        assert "Quantities Needed" in client.get("/r/2/pending-review").text
+        [entry] = client.get("/api/captures").json
+        assert entry["analysis"]["foods"][0]["name"] == "apple"
+        assert entry["analysis"]["status"] == "weight_required"
+        assert entry["analysis"]["items"][0]["grams"] == expected_grams
+        assert entry["analysis"]["items"][0]["eaten_pct"] is None
+        assert entry["analysis"]["kcal"] is None
+        assert client.get(entry["served"]["thumb"]).data == jpeg
+        assert (inbox / accepted.json["filename"]).read_bytes() == jpeg
+        page = client.get(path)
+        assert "data-button-capture" in page.text
+        assert client.post(path + "/manual", data={"food_id": "legacy:apple", "served_weight": "90"}).status_code == 400
+        with app.app_context():
+            assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == 0
+        assert client.post(path + "/manual", data={
+            "food_id": "legacy:apple", "served_weight": "90", "remaining_weight": "40",
+        }).status_code == 200
+        with app.app_context():
+            meal = app.db().execute("SELECT resident_id, served_g, left_g, source FROM meals").fetchone()
+            assert tuple(meal) == (2, 90.0, 40.0, "manual")
+            item = app.db().execute("SELECT grams, kcal FROM meal_items").fetchone()
+            assert tuple(item) == (50.0, 26.0)
+        assert client.get("/r/2/data").headers["X-Pending-Review-Count"] == "0"
+    finally:
+        app.stop_esp32_worker()
+
+
+def test_worker_processes_multiple_uploads_sequentially_without_delaying_http(receiver, jpeg, monkeypatch):
+    app, inbox = button_receiver(receiver)
+    started, release = Event(), Event()
+    calls = []
+
+    def before_scoring():
+        calls.append("called")
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(timeout=8)
+
+    stub_button_recognition(monkeypatch, score=0.02, before_scoring=before_scoring)
+    app.start_esp32_worker()
+    try:
+        first = upload(app, jpeg)
+        assert first.status_code == 201 and started.wait(timeout=8)
+        second = upload(app, jpeg)
+        assert second.status_code == 201
+        assert calls == ["called"]
+        with app.app_context():
+            assert app.claim_esp32_upload() is None
+        release.set()
+        jobs = wait_for_jobs(app, ["done", "done"])
+        assert len({job["capture_id"] for job in jobs}) == 2
+        assert len(calls) == 2
+        entries = app.test_client().get("/api/captures").json
+        assert len(entries) == 2
+        for entry in entries:
+            assert entry["analysis"]["status"] == "confirmation_required"
+            assert [food["name"] for food in entry["analysis"]["foods"][:2]] == ["apple", "banana"]
+        assert app.test_client().get("/r/2/data").headers["X-Pending-Review-Count"] == "2"
+        assert all((inbox / response.json["filename"]).read_bytes() == jpeg for response in (first, second))
+    finally:
+        release.set()
+        app.stop_esp32_worker()
+
+
+def test_worker_failure_preserves_image_and_allows_one_retry(receiver, jpeg, monkeypatch):
+    app, inbox = button_receiver(receiver)
+    fail = True
+
+    def before_scoring():
+        if fail:
+            raise RuntimeError("test encoder failure")
+
+    stub_button_recognition(monkeypatch, before_scoring=before_scoring)
+    accepted = upload(app, jpeg)
+    app.start_esp32_worker()
+    try:
+        [job] = wait_for_jobs(app, ["failed"])
+        assert job["error"] == "test encoder failure"
+        client = app.test_client()
+        path = "/capture/m/" + job["capture_id"]
+        assert "Retry recognition" in client.get(path).text
+        [entry] = client.get("/api/captures").json
+        assert client.get(entry["served"]["thumb"]).data == jpeg
+        assert (inbox / accepted.json["filename"]).read_bytes() == jpeg
+        fail = False
+        assert client.post(path + "/analyse").status_code == 302
+        assert client.post(path + "/analyse").status_code == 409
+        [finished] = wait_for_jobs(app, ["done"])
+        assert finished["capture_id"] == job["capture_id"] and finished["error"] is None
+        with app.app_context():
+            assert app.db().execute("SELECT COUNT(*) FROM captures").fetchone()[0] == 1
+            assert app.db().execute("SELECT COUNT(*) FROM meals").fetchone()[0] == 0
+    finally:
+        app.stop_esp32_worker()
+
+
+def test_worker_recovers_an_interrupted_job_on_startup_and_skips_unassigned_upload(
+    receiver, jpeg, monkeypatch,
+):
+    import json
+    import glasses_client
+
+    app, _inbox = button_receiver(receiver)
+    stub_button_recognition(monkeypatch)
+    assert upload(app, jpeg).status_code == 201
+    with app.app_context():
+        abandoned = app.claim_esp32_upload(now=100, lease_seconds=1)
+    # Simulate a crash after archiving the capture but before committing its database rows.
+    meta = glasses_client.save_meal_phase(
+        app.config["MEALS"], abandoned["capture_id"], "served",
+        {"burst_id": 0, "firmware": esp32_queue.SOURCE, "framesize": "32x24"}, [jpeg],
+    )
+    meta["time_utc"] = abandoned["received_at"]
+    (Path(app.config["MEALS"]) / abandoned["capture_id"] / "served" / "meta.json").write_text(
+        json.dumps(meta), encoding="utf-8",
+    )
+    assert app.test_client().get("/api/captures").json == []
+    app.config["ESP32_RESIDENT_ID"] = "999"
+    assert upload(app, jpeg).status_code == 201
+    restarted = create_app(db_path=app.config["DB"], meals_root=app.config["MEALS"], start_esp32_worker=True)
+    try:
+        done, waiting = wait_for_jobs(restarted, ["done", "awaiting_assignment"])
+        assert done["capture_id"] == abandoned["capture_id"]
+        assert waiting["resident_id"] is None and waiting["claim_token"] is None
+        with restarted.app_context():
+            db = restarted.db()
+            assert [row[0] for row in db.execute("SELECT meal_id FROM captures")] == [done["capture_id"]]
+            assert not esp32_queue.finish(db, abandoned["upload_id"], abandoned["claim_token"])
+    finally:
+        restarted.stop_esp32_worker()
+
+
+def test_unidentified_button_capture_enters_review(receiver, jpeg, monkeypatch):
+    app, _inbox = button_receiver(receiver)
+    stub_button_recognition(monkeypatch)
+    monkeypatch.setattr("food_recognition.identify_whole", lambda *args, **kwargs: ([], True))
+    assert upload(app, jpeg).status_code == 201
+    app.start_esp32_worker()
+    try:
+        wait_for_jobs(app, ["done"])
+        client = app.test_client()
+        assert "Unidentified Food" in client.get("/r/2/pending-review").text
+        [entry] = client.get("/api/captures").json
+        assert entry["analysis"]["foods"] == []
+        assert entry["analysis"]["kcal"] is None
+        assert client.get(entry["served"]["thumb"]).data == jpeg
+    finally:
+        app.stop_esp32_worker()

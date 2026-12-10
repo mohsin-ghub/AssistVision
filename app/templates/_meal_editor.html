@@ -1,7 +1,8 @@
 <form id="mealForm" method="post" enctype="multipart/form-data"
       action="{{ url_for('manual_meal', meal_id=capture.meal_id) if capture else request.path }}"
       {% if capture %}data-preview="{{ url_for('micronutrient_preview') }}"
-      data-estimate="{{ url_for('capture_portion_estimate', meal_id=capture.meal_id) }}"{% endif %}>
+      data-estimate="{{ url_for('capture_portion_estimate', meal_id=capture.meal_id) }}"
+      {% if capture.source == 'esp32-button' %}data-button-capture{% endif %}{% endif %}>
     <div class="form">
       <label>Meal label (optional) <input name="label" value="{{ label or '' }}" maxlength="160"></label>
       {% if not capture %}
@@ -10,6 +11,7 @@
     </div>
     {% if capture %}
     {% if meal %}<p>Weight changes are optional for existing foods. New items need a consumed weight or both measured weights.</p>
+    {% elif capture.source == 'esp32-button' %}<p>Enter the consumed weight or both served and remaining weights. Any served weight estimated from the photo is labeled below.</p>
     {% else %}<p>The app tries to estimate weight from the photo first. If it cannot, it fills in the food's typical serving when the catalog provides one. You can edit either value.</p>{% endif %}
     {% if review.get('estimate', {}).get('status') == 'estimated' %}
     <label><input type="checkbox" name="use_image_portion" value="yes" data-remaining="{{ review.estimate.remaining_pct }}">
