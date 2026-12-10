@@ -149,6 +149,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.config["INDB"] = os.environ.get("INDB_CSV", os.path.join(ROOT, "data", "nutrition_database.csv"))
     app.config["ANALYSE"] = os.environ.get("ANALYSE", "thread")
     app.config["FOOD_RECOGNIZER"] = os.environ.get("FOOD_RECOGNIZER", "whole")
+    app.config["LOG_FOOD_RECOGNITION"] = os.environ.get("LOG_FOOD_RECOGNITION") == "1"
+    if app.config["LOG_FOOD_RECOGNITION"]:
+        app.logger.setLevel("INFO")
     app.config["LEGACY_PORTION"] = False
     if app.config["FOOD_RECOGNIZER"] not in {"whole", "legacy"}:
         raise ValueError("FOOD_RECOGNIZER must be whole or legacy")
@@ -931,8 +934,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         names = [food["name"] for food in catalog]
         if not names:
             raise ValueError("food list is empty")
+        diagnostics = [] if app.config["LOG_FOOD_RECOGNITION"] else None
+        options = {"diagnostics": diagnostics} if diagnostics is not None else {}
         if app.config["FOOD_RECOGNIZER"] == "legacy":
-            foods, review = food_id.identify(image, names), False
+            foods, review = food_id.identify(image, names, **options), False
         else:
             from food_recognition import identify_whole
             capture = db().execute("SELECT resident_id FROM captures WHERE meal_id = ? AND phase = 'served'",
@@ -946,15 +951,29 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                                               {food["id"] for food in food_catalog()}))
                     except (OSError, ValueError, sqlite3.Error):
                         app.logger.exception("Food memory lookup failed for %s", meal_id)
-                foods, review = identify_whole(image, names, on_embedding=compare)
+                foods, review = identify_whole(image, names, on_embedding=compare, **options)
             else:
-                foods, review = identify_whole(image, names)
+                foods, review = identify_whole(image, names, **options)
             if capture and capture["resident_id"] is None:
                 db().execute("UPDATE captures SET resident_id = ? WHERE meal_id = ?", (rid, meal_id))
             review_set(meal_id, suggestions=personalized)
         if not foods:
             raise ValueError("no food identified")
         pending = review or bool(review_of(meal_id).get("draft"))
+        if diagnostics is not None:
+            capture_source = db().execute("SELECT source FROM captures WHERE meal_id = ? AND phase = 'served'",
+                                          (meal_id,)).fetchone()
+            app.logger.info("Food recognition %s", json.dumps({
+                "meal_id": meal_id,
+                "source": capture_source["source"] if capture_source else None,
+                "image_size": [image.shape[1], image.shape[0]],
+                "model": food_id.MODEL,
+                "recognizer": app.config["FOOD_RECOGNIZER"],
+                "candidate_count": len(names),
+                "scores": diagnostics,
+                "result": foods,
+                "needs_confirmation": pending,
+            }))
         save_analysis(meal_id, "identified", foods=foods, needs_confirmation=pending,
                       items=previous.get("items") if review else None)
         return (None if pending else foods), image
@@ -1882,13 +1901,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.post("/capture/upload")
     def capture_upload():
-        """Burst taken in the browser (webcam): JPEG files in the `frames` field."""
+        """Receive webcam frames or uploaded JPEG photos in the `frames` field."""
         target = burst_target()
         frames = [f.read() for f in request.files.getlist("frames")]
         if not frames:
             return jsonify(error="no frames received"), 400
         if any(not f.startswith(b"\xff\xd8") for f in frames):
             return jsonify(error="frames must be JPEG"), 400
+        if request.form.get("source") == "upload":
+            return save_camera_frames(target, frames, "upload", "manual-upload")
         return save_camera_frames(target, frames, "webcam", "browser-webcam", request.form.get("framesize"))
 
     def esp32_address():

@@ -1,5 +1,6 @@
 """Tests for the companion app.  python app/test_app.py"""
 import os
+import json
 import re
 import sys
 import tempfile
@@ -1058,6 +1059,44 @@ def test_whole_image_confirmation_and_catalog_correction():
             chapati = next(f for f in load_foods(app.config["FOODS"]) if f["name"] == "chapati")
             assert item["name"] == "Chapati"
             assert item["kcal"] == round(chapati["kcal_100g"] * .4, 6)
+
+
+def test_recognition_logs_unrounded_scores_for_uploaded_jpeg(caplog):
+    from unittest.mock import patch
+    from PIL import Image
+    import numpy as np
+    import food_id
+
+    with patch.dict(os.environ, {"LOG_FOOD_RECOGNITION": "1"}):
+        app, client = make(analyse="sync", recognizer="whole")
+    photo = BytesIO()
+    Image.new("RGB", (160, 120)).save(photo, format="JPEG")
+    photo.seek(0)
+
+    def scores(views, names):
+        values = np.zeros((len(views), len(names)), dtype=np.float32)
+        values[0, names.index("apple")] = 0.027961
+        values[0, names.index("pickle")] = 0.000054
+        return values
+
+    with patch.object(food_id, "available", return_value=True), patch.object(food_id, "scores", side_effect=scores):
+        response = client.post("/capture/upload", data={
+            "meal_id": "uploaded-photo", "phase": "served", "source": "upload", "frames": [(photo, "photo.jpg")],
+        })
+    assert response.status_code == 201
+    assert response.json["meta"]["fw"] == "manual-upload"
+    [entry] = client.get("/api/captures").json
+    assert entry["served"]["source"] == "upload"
+    assert entry["analysis"]["status"] == "confirmation_required"
+    [log] = [json.loads(message.removeprefix("Food recognition ")) for message in caplog.messages
+             if message.startswith("Food recognition ")]
+    assert log["meal_id"] == "uploaded-photo" and log["source"] == "upload"
+    assert log["image_size"] == [160, 120] and log["candidate_count"] == 61
+    [whole] = log["scores"]
+    assert whole["stage"] == "whole" and len(whole["top5"]) == 5
+    assert whole["top5"][0] == {"name": "apple", "score": float(np.float32(0.027961))}
+    assert whole["margin"] == float(np.float32(0.027961) - np.float32(0.000054))
+    assert log["result"] == entry["analysis"]["foods"] and log["needs_confirmation"] is True
 
 
 def test_records_pages_render():

@@ -1,5 +1,13 @@
 # AssistVision project status
 
+## 10 December 2026 · Repository migration and camera verification
+
+- The standalone project uses `mohsin-ghub/AssistVision` on `main`. The runtime database, captured JPEGs, and device configuration stay local and are excluded from Git.
+- The Capture page explains the browser restriction on computer-camera access over LAN HTTP. On localhost, Chrome opened the physical laptop camera at 1280×720 and generated two 13-frame bursts from advancing video frames. The page now waits for fresh frames and releases the camera when leaving the page or switching sources.
+- The project owner verified two physical ESP32-CAM button captures and uploads with HTTP 201 after starting Flask on port 5000. Both saved JPEGs decoded successfully at 320×240. The ESP32-CAM remains in Station mode.
+- Saved apple JPEGs produced identical scores on repeat inference and matched the previous environment. One 320×240 capture ranked apple first and required confirmation because its score and margin fell below the existing thresholds. The model, preprocessing, thresholds, and recognition decisions are unchanged. Opt-in recognition logging records the raw top five, score margin, and result, and manual JPEG uploads are identified separately from webcam captures.
+- The full Python regression suite passed 98 tests and 16 subtests. Extended simultaneous streaming and button upload testing and the higher-resolution still trial remain separate from the completed migration and button verification.
+
 ## 9 December 2026 · Task 7 Phase 2 · ESP32-CAM wireless JPEG upload
 
 - The existing button task sends the validated JPEG directly from the camera buffer in one POST per debounced press. HTTP 201 confirms delivery. The task uses a 3-second network I/O timeout, performs no automatic retry or redirect, closes the connection, and returns the frame for reuse on every path that acquired one.
@@ -7,7 +15,7 @@
 - One-time setup from the repo root is `python firmware/configure_esp32_upload.py 192.168.1.8`. It creates the ignored `firmware/AssistVision_Firmware/upload_config.h` with a shared token and URL, without printing the token. Flask reads that file at startup, and the Arduino build reads it from the sketch directory. Re-running setup preserves an existing configuration. Edit only `ESP32_UPLOAD_URL` there and rebuild if the Flask address changes.
 - Restart the Flask launch shell without the old `ESP32_UPLOAD_TOKEN` environment override and run `python app/app.py --host 192.168.1.8` using the project environment. Local HTTP is intended for the trusted home network. Received images go to `data/meals/.incoming/esp32/` by default.
 - All 97 Python tests passed with one existing warning. The new regression verified configuration creation, persistence, and Flask authentication. Host C++ checks passed for the exact buffer and length, debounce and queued presses, HTTP 201, auth and server failures, cleanup, and an unconfigured build. Arduino CLI and the ESP32 core were unavailable for a target build.
-- **Physical wireless verification pending.** Upload the sketch, open Serial Monitor at 115200 baud, and check that a press gives one HTTP 201 and creates one JPEG whose byte count matches Serial. Test a long hold and repeated presses while streaming and requesting manual JPEGs. Stop and restart Flask to check that a failed upload releases the buffer and the next press can succeed.
+- **Physical wireless verification complete.** The project owner confirmed HTTP 201 for two button presses with Flask running on port 5000. Both JPEGs were verified in the new project. Extended concurrent streaming, held-button behavior during uploads, and recovery after a failed upload remain separate follow-up checks.
 
 ## 9 December 2026 · Task 7 Phase 1 · Flask JPEG receiver
 

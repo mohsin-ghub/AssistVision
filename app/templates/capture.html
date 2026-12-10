@@ -15,7 +15,7 @@
       <img id="glassesFeed" class="hidden" alt="Live view from the camera glasses">
       <video id="webcamFeed" class="hidden" autoplay playsinline muted></video>
       <img id="esp32Feed" alt="Live view from the ESP32-CAM">
-      <div id="feedMsg" class="feedmsg">Connect to preview the ESP32-CAM.</div>
+      <div id="feedMsg" class="feedmsg" role="status">Connect to preview the ESP32-CAM.</div>
     </div>
     <div id="thumbs" class="thumbs"></div>
   </section>
@@ -71,7 +71,7 @@
   const legacyPortion = {{ legacy_portion|tojson }};
   const analysisEnabled = {{ analysis_enabled|tojson }};
   let src = "glasses", stream = null, glassesTimer, busy = false;
-  let webcamRequest = 0, esp32Connection = null, esp32Ready = false, previewUrl = "";
+  let webcamRequest = 0, webcamReady = false, esp32Connection = null, esp32Ready = false, previewUrl = "";
   let activeMealId = resumed.meal_id || "", activeLabel = resumed.label || "";
   let latestId = "";
   let captureSequence = 0;
@@ -257,8 +257,15 @@
   async function startWebcam(deviceId) {
     stopWebcam();
     const currentRequest = webcamRequest;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      say("Open this page at localhost or HTTPS to use the camera.", true); return;
+    if (!window.isSecureContext) {
+      const localUrl = "http://localhost" + (location.port ? ":" + location.port : "") + location.pathname;
+      say("Your browser blocks the computer camera on this HTTP address. On the computer running AssistVision, open " +
+        localUrl + ". From another device, open AssistVision over HTTPS. You can still upload JPEG photos here.", true);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      say("This browser does not support computer camera access. Try another browser or upload JPEG photos.", true);
+      return;
     }
     say("Starting camera…");
     try {
@@ -270,26 +277,39 @@
       }
       stream = nextStream;
       video.srcObject = stream;
-      await video.play();
+      const track = nextStream.getVideoTracks()[0];
+      track.addEventListener("ended", () => {
+        if (stream !== nextStream) return;
+        stopWebcam();
+        say("The computer camera stopped. Switch camera tabs to reconnect, or upload JPEG photos.", true);
+      }, {once: true});
+      await Promise.all([video.play(), nextWebcamFrame(nextStream, () => {})]);
       if (currentRequest !== webcamRequest) return;
-      say("");
-      const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === "videoinput");
-      if (currentRequest !== webcamRequest || !cameras.length) return;
-      const active = nextStream.getVideoTracks()[0].getSettings().deviceId;
-      webcamSelect.replaceChildren(...cameras.map((device, index) =>
-        new Option(device.label || "Camera " + (index + 1), device.deviceId)));
-      if (cameras.some(device => device.deviceId === active)) webcamSelect.value = active;
     } catch (error) {
       if (currentRequest !== webcamRequest) return;
+      stopWebcam();
       say(error.name === "NotAllowedError" ? "Camera permission was denied." :
         error.name === "NotFoundError" ? "No camera found." : "Could not start the camera: " + error.message, true);
+      return;
     }
+    webcamReady = true;
+    updateCameraButtons();
+    say("");
+    // The default stream can work even when the browser cannot enumerate devices.
+    const devices = await navigator.mediaDevices.enumerateDevices?.().catch(() => []) ?? [];
+    const cameras = devices.filter(device => device.kind === "videoinput" && device.deviceId);
+    if (currentRequest !== webcamRequest || !cameras.length) return;
+    webcamSelect.replaceChildren(new Option("Default camera", ""), ...cameras.map((device, index) =>
+      new Option(device.label || "Camera " + (index + 1), device.deviceId)));
+    if (cameras.some(device => device.deviceId === deviceId)) webcamSelect.value = deviceId;
   }
   function stopWebcam() {
     webcamRequest++;
+    webcamReady = false;
     if (stream) stream.getTracks().forEach(track => track.stop());
     stream = null;
     video.srcObject = null;
+    updateCameraButtons();
   }
   function updateCameraButtons() {
     webcamSelect.disabled = busy;
@@ -298,8 +318,8 @@
     $("esp32Connect").disabled = busy || !!esp32Connection;
     $("esp32Disconnect").disabled = busy || !esp32Connection;
     $("captureGlasses").disabled = busy || (usingEsp32() && !esp32Ready);
-    $("captureWebcam").disabled = busy;
-    $("leftovers").disabled = busy || (usingEsp32() && !esp32Ready);
+    $("captureWebcam").disabled = busy || !webcamReady;
+    $("leftovers").disabled = busy || (usingEsp32() && !esp32Ready) || (src === "webcam" && !webcamReady);
   }
   function stopEsp32() {
     esp32Connection?.abort();
@@ -384,8 +404,11 @@
     }
   }
   window.addEventListener("pagehide", stopEsp32);
+  window.addEventListener("pagehide", stopWebcam);
   window.addEventListener("pageshow", event => {
-    if (event.persisted && usingEsp32()) say("Connect to preview the ESP32-CAM.");
+    if (!event.persisted) return;
+    if (src === "webcam") startWebcam(webcamSelect.value);
+    else if (usingEsp32()) say("Connect to preview the ESP32-CAM.");
   });
   $("esp32Connect").onclick = connectEsp32;
   $("esp32Disconnect").onclick = () => {
@@ -435,16 +458,46 @@
     if (!busy && src !== tab.dataset.src) setSource(tab.dataset.src);
   });
 
-  const grab = () => new Promise((resolve, reject) => {
-    if (!stream || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) {
-      reject(new Error("the camera is not ready"));
-      return;
-    }
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-    canvas.getContext("2d").drawImage(video, 0, 0);
-    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("could not capture a camera frame")), "image/jpeg", 0.95);
-  });
+  function nextWebcamFrame(expected, readFrame) {
+    return new Promise((resolve, reject) => {
+      const track = expected?.getVideoTracks()[0];
+      const startTime = video.currentTime;
+      const hasFrameCallback = typeof video.requestVideoFrameCallback === "function";
+      const schedule = hasFrameCallback ? callback => video.requestVideoFrameCallback(callback) : requestAnimationFrame;
+      const cancel = hasFrameCallback ? id => video.cancelVideoFrameCallback(id) : cancelAnimationFrame;
+      let frameId;
+      const timeout = setTimeout(() => {
+        cancel(frameId);
+        reject(new Error("no new camera frame arrived. Check the camera and try again"));
+      }, 3000);
+      function checkFrame() {
+        if (!track || track.readyState !== "live" || expected !== stream || expected !== video.srcObject) {
+          clearTimeout(timeout);
+          reject(new Error("the camera stopped before capture"));
+          return;
+        }
+        if (track.muted || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth ||
+            (!hasFrameCallback && video.currentTime <= startTime)) {
+          frameId = schedule(checkFrame);
+          return;
+        }
+        clearTimeout(timeout);
+        try { resolve(readFrame()); } catch (error) { reject(error); }
+      }
+      frameId = schedule(checkFrame);
+    });
+  }
+  async function grab(expected) {
+    const canvas = await nextWebcamFrame(expected, () => {
+      const frame = document.createElement("canvas");
+      frame.width = video.videoWidth; frame.height = video.videoHeight;
+      frame.getContext("2d").drawImage(video, 0, 0);
+      return frame;
+    });
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("could not capture a camera frame")), "image/jpeg", 0.95);
+    });
+  }
   async function capture(phase, files) {
     if (busy || (!files && usingEsp32() && !esp32Ready)) return;
     const mealId = phase === "served" ? newMealId() : activeMealId;
@@ -463,6 +516,7 @@
         output.textContent = "Uploading photos…";
         const form = new FormData();
         for (const [key, value] of Object.entries(target)) form.append(key, value);
+        form.append("source", "upload");
         for (const file of files) form.append("frames", file);
         response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
       } else if (usingEsp32()) {
@@ -475,15 +529,17 @@
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify(target)});
       } else {
-        if (!stream || !video.videoWidth) throw new Error("camera is not running");
+        if (!webcamReady) throw new Error("camera is not running");
+        const captureStream = stream;
         const form = new FormData();
         for (const [key, value] of Object.entries(target)) form.append(key, value);
         form.append("framesize", video.videoWidth + "x" + video.videoHeight);
         for (let index = 0; index < FRAMES; index++) {
           output.textContent = `Frame ${index + 1}/${FRAMES}: move slowly across the plate…`;
-          form.append("frames", await grab(), `frame_${String(index).padStart(2, "0")}.jpg`);
+          form.append("frames", await grab(captureStream), `frame_${String(index).padStart(2, "0")}.jpg`);
           await sleep(GAP_MS);
         }
+        if (captureStream !== stream) throw new Error("the camera stopped before upload");
         response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
       }
       const result = await response.json().catch(() => null);

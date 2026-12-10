@@ -9,12 +9,14 @@ MIN_FOCUSED_SCORE = 0.30
 MIN_FOCUSED_MARGIN = 0.10
 
 
-def identify_whole(image, names, *, on_embedding=None):
+def identify_whole(image, names, *, on_embedding=None, diagnostics=None):
     if not names:
         raise ValueError("food list is empty")
     options = {"on_embedding": on_embedding} if on_embedding is not None else {}
     photo = food_id._image(image)
     scores = food_id.scores([photo], names, **options)[0]
+    if diagnostics is not None:
+        diagnostics.append(food_id.score_summary("whole", scores, names))
     ranked = np.argsort(-scores, kind="stable")
     first = ranked[0]
     margin = float(scores[first] - scores[ranked[1]]) if len(ranked) > 1 else float(scores[first])
@@ -29,6 +31,9 @@ def identify_whole(image, names, *, on_embedding=None):
             candidates = [*names, *("white rice with " + s for s in sides)]
             focused = photo.crop((0, round(h * 0.26), w, round(h * 0.83)))
             full, crop = food_id.scores([photo, focused], candidates)
+            if diagnostics is not None:
+                diagnostics.extend((food_id.score_summary("mixed_whole", full, candidates),
+                                    food_id.score_summary("mixed_crop", crop, candidates)))
             best, second = np.argsort(-crop, kind="stable")[:2]
             if best >= len(names) and crop[best] >= .70 and full[best] >= .60 and crop[best] - crop[second] >= .08:
                 return [{"name": name, "score": None} for name in ("rice", sides[best - len(names)])], False
@@ -37,6 +42,8 @@ def identify_whole(image, names, *, on_embedding=None):
     if review and not mixed_dish_suspected and min(w, h) >= 448:
         views = food_id.crops(photo, windows=((0.5, 0.25),))[1:]
         focused_scores = food_id.scores(views, names).max(axis=0)
+        if diagnostics is not None:
+            diagnostics.append(food_id.score_summary("focused", focused_scores, names))
         focused_rank = np.argsort(-focused_scores, kind="stable")
         best = focused_rank[0]
         runner_up = focused_scores[focused_rank[1]] if len(names) > 1 else 0

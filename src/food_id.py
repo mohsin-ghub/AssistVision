@@ -129,12 +129,25 @@ def _image(img) -> Image.Image:
     return Image.fromarray(array[..., :3][:, :, ::-1].copy()).convert("RGB")
 
 
-def identify(img, names, threshold=THRESHOLD, max_items=MAX_ITEMS) -> list[dict]:
+def score_summary(stage, values, names):
+    ranked = np.argsort(-values, kind="stable")
+    margin = values[ranked[0]] - values[ranked[1]] if len(ranked) > 1 else values[ranked[0]]
+    return {
+        "stage": stage,
+        "top5": [{"name": names[i], "score": float(values[i])} for i in ranked[:5]],
+        "margin": float(margin),
+    }
+
+
+def identify(img, names, threshold=THRESHOLD, max_items=MAX_ITEMS, *, diagnostics=None) -> list[dict]:
     names = list(names)
     if not names:
         return []
     image_scores = scores(crops(_image(img)), names)
     best = image_scores.max(axis=0)
+    if diagnostics is not None:
+        diagnostics.extend((score_summary("whole", image_scores[0], names),
+                            score_summary("best_across_views", best, names)))
     whole_top = int(image_scores[0].argmax())
     crop_top = int(best.argmax())
     fallback = whole_top
