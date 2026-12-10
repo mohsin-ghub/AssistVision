@@ -1,5 +1,14 @@
 # AssistVision project status
 
+## Task 8.2 · Physical ESP32-CAM upload registration and queue
+
+- The existing physical-button endpoint still validates and atomically saves the original JPEG under `data/meals/.incoming/esp32/`. HTTP 201 retains the filename, UTC receipt time, and byte count. Each accepted upload gets a unique ID from its filename and a reserved capture ID for later use by the dashboard workflow. Separate button presses get separate IDs even if their JPEG bytes match.
+- An additive SQLite table stores the upload and capture IDs, original image path, UTC receipt time, resident, status, error, and claim lease. Set `ESP32_RESIDENT_ID` in the Flask launch environment to the ID of an existing resident. Missing or invalid settings leave jobs awaiting assignment. A published JPEG with an incomplete database registration is reconciled from its local recovery journal on the next database access after restart or before a job claim. Older inbox files stay outside the queue.
+- Claims are atomic across SQLite connections. Queued jobs and expired claims are eligible for a new lease, and an expired or replaced claimant cannot settle a job. Failed jobs retain their error and JPEG. This phase stops at registration and queue infrastructure. It creates no dashboard capture rows, runs no recognition, and records no nutrition.
+- The offline regression suite passed 107 tests and 16 subtests, with one existing experiment warning. Queue coverage includes resident assignment and deletion, concurrent claims, lease expiry after restart, preserved failure details, and registration recovery after a SQLite write lock. Migration tests used temporary databases.
+- Hardware smoke test for this phase is to start Flask on port 5000 with the intended resident configured, press the button twice, and confirm two HTTP 201 responses, two inbox JPEGs, and two queued jobs for that resident. Station mode and the existing camera configuration remain in use.
+- Physical verification complete. Two 320×240 uploads of 2,984 and 3,122 bytes returned HTTP 201. Independent SQLite connections confirmed two distinct queued jobs and capture IDs assigned to resident 1. The original JPEGs decoded successfully.
+
 ## 10 December 2026 · Repository migration and camera verification
 
 - The standalone project uses `mohsin-ghub/AssistVision` on `main`. The runtime database, captured JPEGs, and device configuration stay local and are excluded from Git.

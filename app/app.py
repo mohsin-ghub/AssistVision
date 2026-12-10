@@ -45,6 +45,7 @@ from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge
 import meal_catalog
 import portion_review
 import food_memory
+import esp32_queue
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import glasses_client
@@ -90,6 +91,7 @@ CREATE TABLE IF NOT EXISTS analyses (meal_id TEXT PRIMARY KEY, updated TEXT NOT 
 CREATE TABLE IF NOT EXISTS capture_reviews (meal_id TEXT PRIMARY KEY, served_empty INTEGER NOT NULL DEFAULT 0,
   cleared_empty INTEGER NOT NULL DEFAULT 0, estimate TEXT, portions TEXT, suggestions TEXT, draft TEXT);
 {food_memory.SCHEMA};
+{esp32_queue.SCHEMA}
 CREATE INDEX IF NOT EXISTS food_memory_resident ON food_memory (resident_id, encoder, food_id);
 """
 
@@ -144,6 +146,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.config["TODAY"] = today
     app.config["MEALS"] = meals_root or os.environ.get("MEALS_ROOT", os.path.join(ROOT, "data", "meals"))
     app.config["ESP32_UPLOAD_TOKEN"] = esp32_upload_token()
+    app.config["ESP32_RESIDENT_ID"] = os.environ.get("ESP32_RESIDENT_ID")
     app.config["GLASSES"] = glasses or os.environ.get("GLASSES_HOST", "assistvision-glasses.local")
     app.config["FOODS"] = os.environ.get("FOODS_CSV", os.path.join(ROOT, "data", "foods.csv"))
     app.config["INDB"] = os.environ.get("INDB_CSV", os.path.join(ROOT, "data", "nutrition_database.csv"))
@@ -158,16 +161,24 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     schema_lock = threading.Lock()
 
-    def db():
+    def db(*, timeout=5, recover_esp32=True):
         if "db" not in g:
-            g.db = sqlite3.connect(app.config["DB"])
+            g.db = sqlite3.connect(app.config["DB"], timeout=timeout)
             g.db.row_factory = sqlite3.Row
             if not app.config.get("DB_READY") or app.config["DB"] == ":memory:":
                 with schema_lock:
                     if not app.config.get("DB_READY") or app.config["DB"] == ":memory:":
                         initialize_db(g.db)
                         app.config["DB_READY"] = True
+        if recover_esp32 and not app.config.get("ESP32_QUEUE_RECOVERED"):
+            esp32_queue.recover_registrations(g.db, app.config["MEALS"], app.logger)
+            app.config["ESP32_QUEUE_RECOVERED"] = True
         return g.db
+
+    def claim_esp32_upload(**options):
+        connection = db(recover_esp32=False)
+        esp32_queue.recover_registrations(connection, app.config["MEALS"], app.logger)
+        return esp32_queue.claim(connection, **options)
 
     def initialize_db(d):
         with d:
@@ -582,6 +593,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         d.execute("DELETE FROM alerts WHERE resident_id = ?", (rid,))
         d.execute("DELETE FROM contacts WHERE resident_id = ?", (rid,))
         d.execute("UPDATE captures SET resident_id = NULL WHERE resident_id = ?", (rid,))
+        esp32_queue.clear_resident(d, rid)
         d.execute("DELETE FROM residents WHERE id = ?", (rid,))
         d.commit()
         return redirect(url_for("home"))
@@ -593,6 +605,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         me = db().execute("SELECT id FROM residents WHERE name = 'Me' ORDER BY id LIMIT 1").fetchone()
         if me:
             db().execute("DELETE FROM contacts WHERE resident_id = ?", (me["id"],))
+            esp32_queue.clear_resident(db(), me["id"])
             db().execute("DELETE FROM residents WHERE id = ?", (me["id"],))
             db().commit()
         seed(app, now())
@@ -1990,7 +2003,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.post("/capture/esp32/upload")
     def esp32_upload():
-        """Receive a standalone hardware JPEG without creating a meal capture."""
+        """Store a hardware JPEG and register it for later analysis."""
         try:
             sender = ip_address(request.remote_addr)
         except ValueError:
@@ -2038,21 +2051,29 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         received_at = datetime.now(timezone.utc)
         filename = f"esp32-{received_at:%Y%m%dT%H%M%S.%fZ}-{uuid4().hex}.jpg"
         folder = Path(app.config["MEALS"]) / ".incoming" / "esp32"
+        image_path = folder / filename
         temporary_path = None
         try:
             folder.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as temporary:
                 temporary_path = Path(temporary.name)
                 temporary.write(jpeg)
-            temporary_path.replace(folder / filename)
+            esp32_queue.journal_upload(image_path, app.config["ESP32_RESIDENT_ID"])
+            temporary_path.replace(image_path)
         except OSError:
-            if temporary_path is not None:
+            for path in (temporary_path, esp32_queue.journal_path(image_path)):
+                if path is None:
+                    continue
                 try:
-                    temporary_path.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 except OSError:
-                    app.logger.exception("Could not clean up the temporary ESP32 upload")
+                    app.logger.exception("Could not clean up an unpublished ESP32 upload")
             app.logger.exception("Could not save ESP32 upload")
             return jsonify(error="The server could not save the JPEG."), 500
+        try:
+            esp32_queue.register(db(timeout=0.25, recover_esp32=False), image_path)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            app.logger.exception("ESP32 JPEG saved. Registration will be retried for %s", filename)
         return jsonify(filename=filename, received_at=received_at.isoformat(), bytes=len(jpeg)), 201
 
     @app.get("/capture/meals/<meal_id>/<phase>/<name>")
@@ -2084,6 +2105,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.jinja_env.globals.update(LOW_MEAL_PCT=LOW_MEAL_PCT, LOW_STREAK=LOW_STREAK)
     app.record_meal = record_meal
     app.db = db
+    app.claim_esp32_upload = claim_esp32_upload
     return app
 
 
