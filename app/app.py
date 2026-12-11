@@ -42,10 +42,12 @@ from uuid import uuid4
 from flask import Flask, Response, abort, g, jsonify, make_response, redirect, render_template, request, send_from_directory, url_for
 from PIL import Image
 from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge
+from werkzeug.serving import make_server
 import meal_catalog
 import portion_review
 import food_memory
 import esp32_queue
+from esp32_discovery import DiscoveryResponder
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import glasses_client
@@ -663,9 +665,6 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         }
         day_meals = [meal for meal in day_meals if meal["capture_id"] not in incomplete]
         pending_count = len(pending_review_captures(captures.values()))
-        served_estimates = [capture for capture in captures.values()
-                            if has_served_estimate(capture)
-                            and capture["served"]["created"][:10] == selected.isoformat()]
         all_items = [item for meal in day_meals for item in meal["items"]]
         def measured(meal):
             return (meal["source"] != "camera" or meal["left_g"] > 0
@@ -693,9 +692,21 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         assignment_warnings = db().execute(
             "SELECT DISTINCT error FROM esp32_upload_jobs WHERE status = 'awaiting_assignment' ORDER BY error"
         ).fetchall()
-        return {"day": selected.isoformat(), "meals": day_meals, "pending_count": pending_count,
+        entries = [dict(meal, confirmed=True) for meal in day_meals]
+        confirmed_captures = {meal["capture_id"] for meal in day_meals}
+        for capture in captures.values():
+            if (not has_served_estimate(capture) or capture["meal_id"] in confirmed_captures
+                    or capture["served"]["created"][:10] != selected.isoformat()):
+                continue
+            served = capture["served"]
+            analysis = capture["analysis"]
+            items = [dict(item, micronutrients=item.get("micronutrients", [])) for item in analysis["items"]]
+            entries.append(dict(analysis, confirmed=False, capture_id=capture["meal_id"], capture_thumb=served["thumb"],
+                                label=capture["label"], served_at=served["created"], total_grams=analysis["grams"],
+                                items=items, micronutrients=meal_catalog.micronutrient_totals(items)))
+        entries.sort(key=lambda entry: datetime.fromisoformat(entry["served_at"]).astimezone(), reverse=True)
+        return {"entries": entries, "is_today": selected == now(), "pending_count": pending_count,
                 "assignment_warnings": assignment_warnings,
-                "served_estimates": served_estimates,
                 "totals": totals_day, "progress": progress,
                 "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
 
@@ -1638,7 +1649,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     def meal_editor_context(*, capture=None, meal=None, items=(), suggestions=(), preferred_food=None):
         catalog = food_catalog()
         by_id = {food["id"]: food for food in catalog}
-        label = (meal or capture)["label"] if capture else ""
+        label = (meal or capture)["label"] if meal or capture else ""
         initial = []
         review = review_of(capture["meal_id"]) if capture else {}
         if review.get("suggestions"):
@@ -1687,8 +1698,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     catalog=[{key: value for key, value in food.items() if key != "micronutrients"} for food in catalog])
 
     @app.route("/r/<int:rid>/meals/new", methods=["GET", "POST"])
+    @app.route("/r/<int:rid>/meals/<int:entry_id>/edit", methods=["GET", "POST"])
     @app.route("/capture/m/<meal_id>/manual", methods=["GET", "POST"])
-    def manual_meal(rid=None, meal_id=None):
+    def manual_meal(rid=None, meal_id=None, entry_id=None):
         d = db()
         capture = linked = None
         with analysis_lock(meal_id) if meal_id else nullcontext():
@@ -1704,10 +1716,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 linked = d.execute("SELECT * FROM meals WHERE capture_id = ?", (meal_id,)).fetchone()
                 rid = (linked["resident_id"] if linked else capture["resident_id"]) or profile_id(
                     commit=request.method == "GET")
+            elif entry_id is not None:
+                linked = d.execute("SELECT * FROM meals WHERE id = ? AND resident_id = ? AND capture_id IS NULL",
+                                   (entry_id, rid)).fetchone()
+                if linked is None:
+                    abort(404)
             r = resident(rid)
             if request.method == "POST":
                 try:
-                    review = review_of(meal_id) if capture else None
+                    review = review_of(meal_id) if capture else {}
                     if review and review.get("served_empty"):
                         raise ValueError("Clear the empty served plate confirmation before recording food.")
                     by_id = {food["id"]: food for food in food_catalog()}
@@ -1741,6 +1758,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                         d.commit()
                         return jsonify(location=url_for("capture_detail", meal_id=meal_id))
                     saved = None
+                    current_items = []
                     item_ids = request.form.getlist("meal_item_id")
                     if linked and item_ids:
                         current_items = d.execute("SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id",
@@ -1758,6 +1776,16 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             raise ValueError("This meal has changed. Reopen the entry and try again.")
                         saved = [current_weights.get(item_id) for item_id in item_ids]
                     items, portions = manual_items(request.form, by_id, review, saved)
+                    # Label and time edits preserve the saved nutrient snapshot and weights.
+                    same_standalone_foods = (
+                        entry_id is not None and saved is not None and len(items) == len(current_items)
+                        and all(str(old["id"]) == item_id and previous is not None
+                                and item["food_id"] == (old["food_id"] or "legacy:" + old["name"].casefold())
+                                and all(math.isclose(part[key], previous[key], abs_tol=1e-6)
+                                        if part[key] is not None and previous[key] is not None else part[key] == previous[key]
+                                        for key in ("served_g", "remaining_g", "consumed_g"))
+                                for old, item_id, item, part, previous in zip(current_items, item_ids, items, portions, saved))
+                    )
                     if capture and capture["source"] == esp32_queue.SOURCE:
                         for part, basis in zip(portions, request.form.getlist("portion_basis")):
                             if part["served_g"] is not None and basis in SERVED_WEIGHT_ESTIMATES:
@@ -1773,9 +1801,11 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                         except ValueError:
                             raise ValueError("Enter the meal date and time.") from None
                         served_at = served_at.isoformat(timespec="minutes")
+                        if linked and served_at == linked["served_at"][:16]:
+                            served_at = linked["served_at"]
                     label = request.form.get("label", "").strip() or ", ".join(item["name"] for item in items)
                     files = [upload for upload in request.files.getlist("photos") if upload.filename]
-                    if len(files) > 8 or (capture and files):
+                    if len(files) > 8 or ((capture or linked) and files):
                         raise ValueError("A new manual meal accepts up to eight photos.")
                     photos = read_meal_photos(files)
                 except ValueError as error:
@@ -1827,10 +1857,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     if meal_id:
                         review_set(meal_id, portions=portions, draft=[])
                     if linked:
-                        d.execute("UPDATE meals SET label = ?, served_g = ?, left_g = ?, "
-                                  "source = 'manual' WHERE id = ?", (label, served_grams, uneaten_grams, linked["id"]))
-                        d.execute("DELETE FROM meal_items WHERE meal_id = ?", (linked["id"],))
-                        insert_meal_items(linked["id"], items)
+                        if same_standalone_foods:
+                            d.execute("UPDATE meals SET label = ?, served_at = ? WHERE id = ?",
+                                      (label, served_at, linked["id"]))
+                        else:
+                            d.execute("UPDATE meals SET label = ?, served_at = ?, served_g = ?, left_g = ?, "
+                                      "source = 'manual' WHERE id = ?",
+                                      (label, served_at, served_grams, uneaten_grams, linked["id"]))
+                            d.execute("DELETE FROM meal_items WHERE meal_id = ?", (linked["id"],))
+                            insert_meal_items(linked["id"], items)
                         d.commit()
                     else:
                         record_meal(rid, served_at, label, served_grams, uneaten_grams, "manual", items, capture_id=meal_id)
@@ -1852,7 +1887,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                          suggestions=recognition_suggestions(meal_id),
                                          preferred_food=request.args.get("food"))
             return render_template("manual_meal.html", today=now(), r=r, meal=linked,
-                                   served_at=f"{selected}T{datetime.now():%H:%M}", **editor)
+                                   served_at=linked["served_at"][:16] if linked else f"{selected}T{datetime.now():%H:%M}", **editor)
 
     def read_meal_photos(files):
         if not files:
@@ -2420,6 +2455,14 @@ if __name__ == "__main__":
     application = create_app(glasses=a.glasses, start_esp32_worker=False)
     if a.seed:
         seed(application, date.today())
-    if application.config["ANALYSE"] != "off":
-        application.start_esp32_worker()
-    application.run(host=a.host, port=a.port)
+    # Bind HTTP before advertising it, and stop both background workers on exit.
+    with make_server(a.host, a.port, application, threaded=True) as server:
+        server.log_startup()
+        try:
+            if application.config["ANALYSE"] != "off":
+                application.start_esp32_worker()
+            with DiscoveryResponder(server.socket.getsockname()[0], server.server_port, application.config["ESP32_UPLOAD_TOKEN"],
+                                    application.logger):
+                server.serve_forever()
+        finally:
+            application.stop_esp32_worker()

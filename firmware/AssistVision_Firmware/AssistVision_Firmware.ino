@@ -10,11 +10,11 @@
 // The board header selects the AI Thinker pin map. Credentials are local to this sketch.
 #include "board_config.h"
 #include "secrets.h"
+#include "server_discovery.h"
 
 #if __has_include("upload_config.h")
 #include "upload_config.h"
 #else
-#define ESP32_UPLOAD_URL ""
 #define ESP32_UPLOAD_TOKEN ""
 #endif
 
@@ -66,6 +66,10 @@ static bool startAccessPoint() {
 
 static void startStation() {
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent([](arduino_event_id_t event) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED || event == ARDUINO_EVENT_WIFI_STA_LOST_IP ||
+        event == ARDUINO_EVENT_WIFI_STA_GOT_IP) discoveryNetworkChanged();
+  });
   WiFi.begin(ssid, password);
   WiFi.setSleep(false);
 
@@ -79,18 +83,20 @@ static void startStation() {
 }
 
 static UploadResult uploadButtonJpeg(const uint8_t *data, size_t size) {
-  if (ESP32_UPLOAD_URL[0] == '\0' || ESP32_UPLOAD_TOKEN[0] == '\0') {
-    return {0, "skipped: upload is not configured"};
-  }
-  if (!USE_ACCESS_POINT && WiFi.status() != WL_CONNECTED) {
+  if (USE_ACCESS_POINT) return {0, "skipped: automatic AP-mode JPEG transfer is pending"};
+  if (WiFi.status() != WL_CONNECTED) {
     return {0, "failed: Wi-Fi disconnected"};
   }
   if (size > UPLOAD_MAX_BYTES) {
     return {0, "failed: JPEG exceeds 4 MiB"};
   }
 
+  char url[64];
+  if (const char *failure = discoverUploadUrl(ESP32_UPLOAD_TOKEN, url, sizeof(url))) {
+    return {0, failure};
+  }
   esp_http_client_config_t config = {};
-  config.url = ESP32_UPLOAD_URL;
+  config.url = url;
   config.method = HTTP_METHOD_POST;
   config.timeout_ms = UPLOAD_TIMEOUT_MS;
   config.disable_auto_redirect = true;
@@ -115,6 +121,7 @@ static UploadResult uploadButtonJpeg(const uint8_t *data, size_t size) {
   if (httpCode == 201) {
     return {httpCode, "succeeded"};
   }
+  invalidateDiscoveredServer();
   if (httpCode == 401 || httpCode == 403) {
     return {httpCode, "failed: authentication or access denied"};
   }
@@ -130,7 +137,10 @@ static UploadResult uploadButtonJpeg(const uint8_t *data, size_t size) {
 static void captureButtonJpegs(void *) {
   for (;;) {
     // Consume one notification per press and keep frame waits off the button polling loop.
-    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+    if (!ulTaskNotifyTake(pdFALSE, USE_ACCESS_POINT ? portMAX_DELAY : pdMS_TO_TICKS(250))) {
+      pollServerDiscovery(ESP32_UPLOAD_TOKEN);
+      continue;
+    }
     const unsigned long startedAt = millis();
 
     // The camera driver's frame queue gives each caller exclusive ownership until return.
@@ -276,7 +286,6 @@ void setup() {
 
   const IPAddress ip = USE_ACCESS_POINT ? WiFi.softAPIP() : WiFi.localIP();
   Serial.printf("Wi-Fi mode: %s\n", USE_ACCESS_POINT ? "Access Point (AP)" : "Station (STA)");
-  Serial.printf("Wi-Fi network: %s\n", USE_ACCESS_POINT ? AP_SSID : ssid);
   Serial.print("IP address: ");
   Serial.println(ip);
 

@@ -233,7 +233,7 @@ class CaptureTests(TestCase):
         response = self.c.get(dashboard_url)
         page = response.text
         self.assertEqual(page.count(thumb), 1)
-        self.assertIn("Open entry", page)
+        self.assertIn("Edit entry", page)
         self.assertEqual(response.headers["X-Pending-Review-Count"], "0")
         dashboard = self.c.get(f"/r/1?day={day}").text
         self.assertIn('/r/1/pending-review?', dashboard)

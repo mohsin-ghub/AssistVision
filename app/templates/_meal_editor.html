@@ -10,14 +10,12 @@
       <label>Date and time <input type="datetime-local" name="served_at" value="{{ served_at }}" required></label>
       {% endif %}
     </div>
-    {% if capture %}
     {% if meal %}<p>Leave all three weights blank to keep the saved quantity for an existing food.</p>
-    {% elif capture.source == 'esp32-button' %}<p>Use <strong>Save served estimate</strong> to update the food or served weight while leaving intake unconfirmed.</p>
-    {% else %}<p>The app tries to estimate weight from the photo first. If it cannot, it fills in the food's typical serving when the catalog provides one. You can edit either value.</p>{% endif %}
-    {% if review.get('estimate', {}).get('status') == 'estimated' %}
+    {% elif capture and capture.source == 'esp32-button' %}<p>Use <strong>Save served estimate</strong> to update the food or served weight while leaving intake unconfirmed.</p>
+    {% elif capture %}<p>The app tries to estimate weight from the photo first. If it cannot, it fills in the food's typical serving when the catalog provides one. You can edit either value.</p>{% endif %}
+    {% if capture and review.get('estimate', {}).get('status') == 'estimated' %}
     <label><input type="checkbox" name="use_image_portion" value="yes" data-remaining="{{ review.estimate.remaining_pct }}">
       Use the photo estimate for one food. Enter its served weight and leave the other weights blank.</label>
-    {% endif %}
     {% endif %}
     <p id="weightHelp">For each food, enter its served weight or the amount consumed. If you leave both remaining and consumed weights blank, confirming and saving the meal counts the full served portion as consumed.</p>
     <div id="mealItems" aria-describedby="weightHelp"></div>
@@ -32,7 +30,7 @@
       Remember this food for this resident. I confirm the served photo contains only this food.</label>
     {% endif %}
     {% if capture %}<details id="mealMicros" hidden><summary>Meal micronutrients</summary><ul></ul></details>{% endif %}
-    {% if not capture %}
+    {% if not capture and not meal %}
     <label>Photos (optional, up to 8 JPEG or PNG files)
       <input name="photos" type="file" accept="image/jpeg,image/png" multiple>
     </label>
