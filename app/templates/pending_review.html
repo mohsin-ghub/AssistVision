@@ -13,6 +13,8 @@
         <div class="entry-time">{{ capture.served.created[:10]|dlong }} · {{ capture.served.created|hm }}</div>
         {% if capture.label %}<div class="entry-title">{{ capture.label }}</div>{% endif %}
         <p class="muted small">{{ 'Food Details Incomplete – Pending Review' if capture.served.recorded_source
+                                 else 'Recognition failed – Pending Review' if capture.served.source == 'esp32-button' and capture.analysis and capture.analysis.status in ('error', 'unavailable')
+                                 else 'Quantities Needed – Pending Review' if capture.served.source == 'esp32-button' and capture.analysis and capture.analysis.status == 'weight_required'
                                  else 'Weight Needed – Pending Review' if capture.analysis and capture.analysis.status == 'weight_required'
                                  else 'Unidentified Food – Pending Review' }}</p>
       </div>

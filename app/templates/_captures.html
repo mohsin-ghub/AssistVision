@@ -19,6 +19,7 @@
       {% elif m.analysis and m.analysis.error %}<span class="muted">{{ m.analysis.error }}</span>
       {% elif m.analysis and m.analysis.status == 'confirmation_required' %}<span class="muted">Review foods and quantities</span>
       {% elif m.analysis and m.analysis.status == 'weight_required' %}<span class="muted">Weight needed</span>
+      {% elif m.analysis and m.analysis.status == 'served_estimate' %}<span class="muted">Served nutrition estimated · Consumption unconfirmed</span>
       {% elif m.analysis and m.analysis.status == 'identified' %}<span class="muted">Foods identified</span>
       {% endif %}
       <a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}">View</a>

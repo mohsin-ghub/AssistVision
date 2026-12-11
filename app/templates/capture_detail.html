@@ -51,9 +51,10 @@ Stored in <code>{{ c.folder }}</code></p>
   {% elif estimation.get('status') == 'uncertain' %}<p>Photo estimate uncertain. {{ estimation.note }}</p>
   {% elif m.served and not m.cleared %}<p class="muted">Add a leftovers photo for a before-and-after estimate, or enter quantities manually.</p>
   {% endif %}
-  {% if review.get('draft') %}<p role="status">The photo and your food choices are saved. Return here when you have the quantities.</p>{% endif %}
+  {% if review.get('draft') and (not m.analysis or m.analysis.status != 'served_estimate') %}<p role="status">The photo and your food choices are saved. Return here when you have the quantities.</p>{% endif %}
   {% if request.args.get('memory') %}<p role="status">{{ request.args.get('memory') }}</p>{% endif %}
   {% if remembered %}<p>Remembered food photo for {{ remembered.food_name }}.</p>{% endif %}
+  {% if request.args.get('retry') %}<p role="status">Retry requested. Refresh to see the result.</p>{% endif %}
   {% if review.get('suggestions') and not review.get('served_empty') %}
     <div><p>Personalized suggestions from confirmed photos. Check the food before saving.</p>
       {% for food in review.suggestions %}<span class="food">{{ food.name }} · similarity {{ '%.2f'|format(food.similarity) }}</span>{% endfor %}
@@ -61,7 +62,7 @@ Stored in <code>{{ c.folder }}</code></p>
   {% endif %}
   {% if suggestions %}
     <div>
-      <p class="muted">{{ 'Recognized food' if m.analysis and m.analysis.status == 'weight_required' else
+      <p class="muted">{{ 'Recognized food' if m.analysis and m.analysis.status in ('weight_required', 'served_estimate') else
                           'Recognition suggestion' if suggestions|length == 1 else 'Alternative recognition suggestions for the same food' }}</p>
       <div class="foods">{% for food in suggestions %}<span class="food">{{ food.name }} {{ (food.score * 100)|round|int }}%</span>{% endfor %}</div>
     </div>
@@ -74,11 +75,15 @@ Stored in <code>{{ c.folder }}</code></p>
     <p>Confirm the food before saving nutrition. Search the catalog below to correct or add foods.</p>
     {% if m.analysis.error %}<p class="muted">{{ m.analysis.error }}</p>{% endif %}
     {% elif m.analysis.status == 'weight_required' %}
-    <p>This capture is waiting for a weight. Use the serving shown below or analyse the photo again.</p>
+    {% if m.served.source == 'esp32-button' %}
+    <p>Served weight is missing. Enter it below to calculate served nutrition.</p>
+    {% else %}<p>This capture is waiting for a weight. Use the serving shown below or analyse the photo again.</p>{% endif %}
+    {% elif m.analysis.status == 'served_estimate' %}
+    <p>Estimated served nutrition. Consumption is still unconfirmed.</p>
     {% elif m.analysis.status == 'analysing' %}<p class="muted">Updating intake from leftovers…</p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>
     {% elif m.analysis.status == 'done' %}<p class="muted">{{ 'Foods and consumed weights entered manually.' if m.analysis.method == 'manual' else 'Analysis complete.' }}</p>{% endif %}
-    {% if m.analysis.method and m.analysis.method != 'manual' %}<p class="muted">
+    {% if m.analysis.method and m.analysis.method not in ('manual', 'served_estimate') %}<p class="muted">
       {{ 'Quantity measured with a scale' if m.analysis.method == 'scale' else
          'Quantity estimated using the marker mat' if m.analysis.method == 'mat' else
          'Quantity estimated using the 50 mm overhead marker' if m.analysis.method == 'overhead marker' else
@@ -102,7 +107,7 @@ Stored in <code>{{ c.folder }}</code></p>
           <td>{% if review.get('portions') and loop.index0 < review.portions|length %}
                 {% set part = review.portions[loop.index0] %}
                 <span class="tag">{{ {'serving': 'typical serving', 'plate': 'estimated (plate)', 'mat': 'estimated (mat)', 'overhead marker': 'estimated (overhead marker)', 'apple marker': 'estimated (50 mm marker)'}.get(part.method, part.method) }}</span>
-                {% if part.served_g is not none %}<div>Served {{ '%g'|format(part.served_g) }} g</div>{% endif %}
+                {% if part.served_g is not none %}<div>Served {{ '%g'|format(part.served_g) }} g{% if part.get('served_basis') %} ({{ 'standard serving estimate' if part.served_basis == 'serving' else 'photo portion estimate' }}){% endif %}</div>{% endif %}
                 {% if part.remaining_g is not none %}<div>Remaining {{ 'about ' if part.method == 'image estimate' }}{{ '%g'|format(part.remaining_g) }} g</div>{% endif %}
                 {% if part.served_g %}<div>{{ (100 * part.consumed_g / part.served_g)|pct }} consumed</div>{% endif %}
               {% elif item.quantity == 'manual' %}<span class="tag">manual</span>
@@ -111,7 +116,7 @@ Stored in <code>{{ c.folder }}</code></p>
               {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
               {% elif item.quantity == 'overhead marker' %}<span class="tag">estimated (overhead marker)</span>
               {% elif item.quantity == 'apple marker' %}<span class="tag">estimated (50 mm marker)</span>
-              {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% else %}<span class="muted">–</span>{% endif %}</td></tr>
+              {% elif item.quantity == 'serving' %}<span class="tag">{{ 'estimated (standard serving)' if m.analysis.status == 'served_estimate' else 'typical serving' }}</span>{% else %}<span class="muted">–</span>{% endif %}</td></tr>
       {% endfor %}
         {% set total = m.analysis if m.analysis else meal %}
         <tr class="total"><th>Total{% set item = total %}{% include "_item_nutrition_details.html" %}</th><th class="num">{{ '%g g'|format(total.grams) if total.grams is not none else '–' }}</th>
@@ -133,13 +138,17 @@ Stored in <code>{{ c.folder }}</code></p>
         {% include "_meal_editor.html" %}
       </details>
     {% else %}
-      {% if not m.analysis or m.analysis.status not in ('confirmation_required', 'weight_required') %}<h3>Record manually</h3>{% endif %}
+      {% if not m.analysis or m.analysis.status not in ('confirmation_required', 'weight_required', 'served_estimate') %}<h3>Record manually</h3>{% endif %}
       {% include "_meal_editor.html" %}
     {% endif %}
     </div>
   {% endif %}
   <div class="row">
-    {% if not meal or meal.source not in ('scale', 'manual') %}
+    {% if m.served and m.served.source == 'esp32-button' %}
+      {% if not meal and m.resident_id and m.analysis and m.analysis.status in ('error', 'unavailable') %}
+      <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn ghost">Retry recognition</button></form>
+      {% endif %}
+    {% elif not meal or meal.source not in ('scale', 'manual') %}
     <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn ghost">Analyse again</button></form>
     {% endif %}
     {% if meal %}<form method="post" action="{{ url_for('capture_unrecord', meal_id=m.meal_id) }}"

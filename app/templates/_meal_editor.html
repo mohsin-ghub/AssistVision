@@ -1,7 +1,9 @@
 <form id="mealForm" method="post" enctype="multipart/form-data"
       action="{{ url_for('manual_meal', meal_id=capture.meal_id) if capture else request.path }}"
       {% if capture %}data-preview="{{ url_for('micronutrient_preview') }}"
-      data-estimate="{{ url_for('capture_portion_estimate', meal_id=capture.meal_id) }}"{% endif %}>
+      data-estimate="{{ url_for('capture_portion_estimate', meal_id=capture.meal_id) }}"
+      {% if capture.source == 'esp32-button' %}data-button-capture{% endif %}
+      {% if review.get('cleared_empty') %}data-cleared-empty{% endif %}{% endif %}>
     <div class="form">
       <label>Meal label (optional) <input name="label" value="{{ label or '' }}" maxlength="160"></label>
       {% if not capture %}
@@ -9,14 +11,16 @@
       {% endif %}
     </div>
     {% if capture %}
-    {% if meal %}<p>Weight changes are optional for existing foods. New items need a consumed weight or both measured weights.</p>
+    {% if meal %}<p>Leave all three weights blank to keep the saved quantity for an existing food.</p>
+    {% elif capture.source == 'esp32-button' %}<p>Use <strong>Save served estimate</strong> to update the food or served weight while leaving intake unconfirmed.</p>
     {% else %}<p>The app tries to estimate weight from the photo first. If it cannot, it fills in the food's typical serving when the catalog provides one. You can edit either value.</p>{% endif %}
     {% if review.get('estimate', {}).get('status') == 'estimated' %}
     <label><input type="checkbox" name="use_image_portion" value="yes" data-remaining="{{ review.estimate.remaining_pct }}">
       Use the photo estimate for one food. Enter its served weight and leave the other weights blank.</label>
     {% endif %}
     {% endif %}
-    <div id="mealItems"></div>
+    <p id="weightHelp">For each food, enter its served weight or the amount consumed. If you leave both remaining and consumed weights blank, confirming and saving the meal counts the full served portion as consumed.</p>
+    <div id="mealItems" aria-describedby="weightHelp"></div>
     <div class="meal-actions">
       <button class="btn ghost" type="button" id="addFood">Add another food item</button>
       <button class="btn ghost" type="button" id="openCustom">Add a custom food</button>
@@ -33,10 +37,14 @@
       <input name="photos" type="file" accept="image/jpeg,image/png" multiple>
     </label>
     {% endif %}
-    <div><button class="btn" type="submit">{{ 'Confirm and save meal nutrition' if capture else 'Save meal' }}</button></div>
+    <div><button class="btn" type="submit">Confirm and save meal nutrition</button></div>
     {% if capture and not meal %}
+    {% if capture.source == 'esp32-button' %}
+    <div><button class="btn ghost" type="submit" name="save_draft" value="yes" formnovalidate>Save served estimate</button></div>
+    {% else %}
     <div><button class="btn ghost" type="submit" name="save_draft" value="yes" formnovalidate>Save photo and foods for later</button></div>
     <p class="muted small">Saves a draft you can reopen from Captures. Nutrition is logged when you confirm the meal.</p>
+    {% endif %}
     {% endif %}
     <p id="mealError" role="alert"></p>
 </form>
@@ -47,12 +55,10 @@
     <div class="form">
       <label>Search foods <input class="food-query" type="search" placeholder="e.g. tea, rice, banana" autocomplete="off"></label>
       <label>Food <select name="food_id" class="food-choice" required></select></label>
-      {% if capture %}
-      <input type="hidden" name="portion_basis">
+      {% if capture %}<input type="hidden" name="portion_basis">{% endif %}
       <label>Served weight (g) <input name="served_weight" type="number" min="0" max="1000000" step="any"></label>
-      <label>Remaining weight (g) <input name="remaining_weight" type="number" min="0" max="1000000" step="any"></label>
-      {% endif %}
-      <label>Consumed weight (g) <input name="grams" type="number" min="{{ 0 if capture else '.001' }}" max="1000000" step="any" {% if not capture %}required{% endif %}></label>
+      <label>Remaining weight (g, optional) <input name="remaining_weight" type="number" min="0" max="1000000" step="any"></label>
+      <label>Consumed weight (g, optional) <input name="grams" type="number" min="0" max="1000000" step="any"></label>
     </div>
     <p class="muted small food-source"></p>
     {% if capture %}<p class="muted small portion-source" aria-live="polite"></p>{% endif %}

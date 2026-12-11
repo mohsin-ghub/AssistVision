@@ -36,7 +36,7 @@ from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address, IPv4Network, ip_address
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
 from flask import Flask, Response, abort, g, jsonify, make_response, redirect, render_template, request, send_from_directory, url_for
@@ -45,6 +45,7 @@ from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge
 import meal_catalog
 import portion_review
 import food_memory
+import esp32_queue
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import glasses_client
@@ -67,6 +68,7 @@ CAMERA_NETWORKS = tuple(IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0
 CAMERA_TIMEOUT = 5
 CAMERA_JPEG_LIMIT = 4 * 1024 * 1024
 CAMERA_JPEG_PIXEL_LIMIT = 12_000_000
+SERVED_WEIGHT_ESTIMATES = {"serving", "mat", "plate", "overhead marker", "apple marker"}
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS residents (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, notes TEXT,
@@ -90,6 +92,7 @@ CREATE TABLE IF NOT EXISTS analyses (meal_id TEXT PRIMARY KEY, updated TEXT NOT 
 CREATE TABLE IF NOT EXISTS capture_reviews (meal_id TEXT PRIMARY KEY, served_empty INTEGER NOT NULL DEFAULT 0,
   cleared_empty INTEGER NOT NULL DEFAULT 0, estimate TEXT, portions TEXT, suggestions TEXT, draft TEXT);
 {food_memory.SCHEMA};
+{esp32_queue.SCHEMA}
 CREATE INDEX IF NOT EXISTS food_memory_resident ON food_memory (resident_id, encoder, food_id);
 """
 
@@ -138,7 +141,9 @@ def esp32_upload_token():
 
 
 def create_app(db_path: str | None = None, today: date | None = None, meals_root: str | None = None,
-               glasses: str | None = None) -> Flask:
+               glasses: str | None = None, *, start_esp32_worker: bool | None = None) -> Flask:
+    if start_esp32_worker is None:
+        start_esp32_worker = db_path is None and meals_root is None
     app = Flask(__name__)
     app.config["DB"] = db_path or os.environ.get("CARE_DB", os.path.join(os.path.dirname(__file__), "care.db"))
     app.config["TODAY"] = today
@@ -158,16 +163,24 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     schema_lock = threading.Lock()
 
-    def db():
+    def db(*, timeout=5, recover_esp32=True):
         if "db" not in g:
-            g.db = sqlite3.connect(app.config["DB"])
+            g.db = sqlite3.connect(app.config["DB"], timeout=timeout)
             g.db.row_factory = sqlite3.Row
             if not app.config.get("DB_READY") or app.config["DB"] == ":memory:":
                 with schema_lock:
                     if not app.config.get("DB_READY") or app.config["DB"] == ":memory:":
                         initialize_db(g.db)
                         app.config["DB_READY"] = True
+        if recover_esp32 and not app.config.get("ESP32_QUEUE_RECOVERED"):
+            esp32_queue.recover_registrations(g.db, app.config["MEALS"], app.logger)
+            app.config["ESP32_QUEUE_RECOVERED"] = True
         return g.db
+
+    def claim_esp32_upload(**options):
+        connection = db(recover_esp32=False)
+        esp32_queue.recover_registrations(connection, app.config["MEALS"], app.logger)
+        return esp32_queue.claim(connection, **options)
 
     def initialize_db(d):
         with d:
@@ -582,6 +595,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         d.execute("DELETE FROM alerts WHERE resident_id = ?", (rid,))
         d.execute("DELETE FROM contacts WHERE resident_id = ?", (rid,))
         d.execute("UPDATE captures SET resident_id = NULL WHERE resident_id = ?", (rid,))
+        esp32_queue.clear_resident(d, rid)
         d.execute("DELETE FROM residents WHERE id = ?", (rid,))
         d.commit()
         return redirect(url_for("home"))
@@ -593,6 +607,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         me = db().execute("SELECT id FROM residents WHERE name = 'Me' ORDER BY id LIMIT 1").fetchone()
         if me:
             db().execute("DELETE FROM contacts WHERE resident_id = ?", (me["id"],))
+            esp32_queue.clear_resident(db(), me["id"])
             db().execute("DELETE FROM residents WHERE id = ?", (me["id"],))
             db().commit()
         seed(app, now())
@@ -648,6 +663,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         }
         day_meals = [meal for meal in day_meals if meal["capture_id"] not in incomplete]
         pending_count = len(pending_review_captures(captures.values()))
+        served_estimates = [capture for capture in captures.values()
+                            if has_served_estimate(capture)
+                            and capture["served"]["created"][:10] == selected.isoformat()]
         all_items = [item for meal in day_meals for item in meal["items"]]
         def measured(meal):
             return (meal["source"] != "camera" or meal["left_g"] > 0
@@ -672,7 +690,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                      "pct": min(100, round(100 * (totals_day[key] or 0) / targets[key]))}
                     for key, label, unit in (("kcal", "Calories", "kcal"), ("protein_g", "Protein", "g"),
                                              ("carbs_g", "Carbs", "g"), ("fat_g", "Fat", "g"))]
+        assignment_warnings = db().execute(
+            "SELECT DISTINCT error FROM esp32_upload_jobs WHERE status = 'awaiting_assignment' ORDER BY error"
+        ).fetchall()
         return {"day": selected.isoformat(), "meals": day_meals, "pending_count": pending_count,
+                "assignment_warnings": assignment_warnings,
+                "served_estimates": served_estimates,
                 "totals": totals_day, "progress": progress,
                 "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
 
@@ -687,9 +710,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         response.headers["X-Pending-Review-Count"] = str(day_data["pending_count"])
         return response
 
+    def has_served_estimate(capture):
+        served = capture.get("served")
+        return (served and not served["served_empty"] and served["recorded_source"] is None
+                and (capture.get("analysis") or {}).get("status") == "served_estimate")
+
     def pending_review_captures(captures):
         return [capture for capture in captures
                 if (served := capture.get("served")) and not served["served_empty"]
+                and not has_served_estimate(capture)
                 and (served["recorded_source"] is None or served["recorded_incomplete"])]
 
     @app.get("/r/<int:rid>/pending-review")
@@ -781,6 +810,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             abort(make_response(jsonify(error="meal id: letters, digits, - and _ only (e.g. 2026-10-14-lunch)"), 400))
         if phase not in glasses_client.PHASES:
             abort(make_response(jsonify(error=f"phase must be one of {glasses_client.PHASES}"), 400))
+        if phase == "served" and esp32_queue.CAPTURE_ID.fullmatch(meal_id):
+            abort(make_response(jsonify(error="This capture ID is reserved for the physical camera."), 409))
         rid = f.get("resident_id")
         rid = int(rid) if str(rid or "").isdigit() else None
         if rid is not None and db().execute("SELECT 1 FROM residents WHERE id = ?", (rid,)).fetchone() is None:
@@ -823,6 +854,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     try:
                         with open(mp) as fh:
                             meta = json.load(fh)
+                        if ph == "served" and meta.get("fw") == esp32_queue.SOURCE:
+                            continue  # The queue publishes the resident and result together.
                         source = {"browser-webcam": "webcam", "manual-upload": "upload",
                                   "esp32-cam": "esp32-cam"}.get(meta.get("fw"), "glasses")
                         store_capture(meta, None, "", source,
@@ -854,7 +887,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         return result
 
     def save_analysis(meal_id, status, foods=None, items=None, method=None, eaten_pct=None, protein_g=None,
-                      error=None, kcal=None, carbs_g=None, fat_g=None, grams=None, needs_confirmation=False):
+                      error=None, kcal=None, carbs_g=None, fat_g=None, grams=None, needs_confirmation=False,
+                      *, commit=True):
         db().execute("INSERT INTO analyses (meal_id, updated, status, foods, items, method, eaten_pct, protein_g, "
                      "error, kcal, carbs_g, fat_g, grams, needs_confirmation) "
                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(meal_id) DO UPDATE SET "
@@ -868,7 +902,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                       json.dumps(foods, ensure_ascii=False) if foods is not None else None,
                       json.dumps(items, ensure_ascii=False) if items is not None else None,
                       method, eaten_pct, protein_g, error, kcal, carbs_g, fat_g, grams, needs_confirmation))
-        db().commit()
+        if commit:
+            db().commit()
 
     def analysis_tools():
         try:
@@ -925,25 +960,18 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         review_set(meal_id, estimate=estimate)
         db().commit()
 
-    def identify_served(meal_id, cv2, food_id):
-        previous = analysis_data(meal_id) or {}
-        save_analysis(meal_id, "identifying", needs_confirmation=bool(previous.get("needs_confirmation")),
-                      foods=previous.get("foods"), items=previous.get("items"))
-        image = centre_frame(cv2, meal_id, "served")
+    def recognize_foods(meal_id, image, food_id, rid):
         catalog = load_foods(app.config["FOODS"])
         names = [food["name"] for food in catalog]
         if not names:
             raise ValueError("food list is empty")
         diagnostics = [] if app.config["LOG_FOOD_RECOGNITION"] else None
         options = {"diagnostics": diagnostics} if diagnostics is not None else {}
+        personalized = []
         if app.config["FOOD_RECOGNIZER"] == "legacy":
             foods, review = food_id.identify(image, names, **options), False
         else:
             from food_recognition import identify_whole
-            capture = db().execute("SELECT resident_id FROM captures WHERE meal_id = ? AND phase = 'served'",
-                                   (meal_id,)).fetchone()
-            rid = capture["resident_id"] if capture and capture["resident_id"] is not None else profile_id()
-            personalized = []
             if db().execute("SELECT 1 FROM food_memory WHERE resident_id = ? LIMIT 1", (rid,)).fetchone():
                 def compare(embedding, encoder):
                     try:
@@ -954,26 +982,42 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 foods, review = identify_whole(image, names, on_embedding=compare, **options)
             else:
                 foods, review = identify_whole(image, names, **options)
+        return foods, review, personalized, diagnostics, len(names)
+
+    def log_recognition(meal_id, source, image, food_id, foods, pending, diagnostics, candidate_count):
+        if diagnostics is not None:
+            app.logger.info("Food recognition %s", json.dumps({
+                "meal_id": meal_id,
+                "source": source,
+                "image_size": [image.shape[1], image.shape[0]],
+                "model": food_id.MODEL,
+                "recognizer": app.config["FOOD_RECOGNIZER"],
+                "candidate_count": candidate_count,
+                "scores": diagnostics,
+                "result": foods,
+                "needs_confirmation": pending,
+            }))
+
+    def identify_served(meal_id, cv2, food_id):
+        previous = analysis_data(meal_id) or {}
+        save_analysis(meal_id, "identifying", needs_confirmation=bool(previous.get("needs_confirmation")),
+                      foods=previous.get("foods"), items=previous.get("items"))
+        image = centre_frame(cv2, meal_id, "served")
+        capture = db().execute("SELECT resident_id, source FROM captures WHERE meal_id = ? AND phase = 'served'",
+                               (meal_id,)).fetchone()
+        rid = capture["resident_id"] if capture else None
+        if rid is None and app.config["FOOD_RECOGNIZER"] != "legacy":
+            rid = profile_id()
+        foods, review, personalized, diagnostics, count = recognize_foods(meal_id, image, food_id, rid)
+        if app.config["FOOD_RECOGNIZER"] != "legacy":
             if capture and capture["resident_id"] is None:
                 db().execute("UPDATE captures SET resident_id = ? WHERE meal_id = ?", (rid, meal_id))
             review_set(meal_id, suggestions=personalized)
         if not foods:
             raise ValueError("no food identified")
         pending = review or bool(review_of(meal_id).get("draft"))
-        if diagnostics is not None:
-            capture_source = db().execute("SELECT source FROM captures WHERE meal_id = ? AND phase = 'served'",
-                                          (meal_id,)).fetchone()
-            app.logger.info("Food recognition %s", json.dumps({
-                "meal_id": meal_id,
-                "source": capture_source["source"] if capture_source else None,
-                "image_size": [image.shape[1], image.shape[0]],
-                "model": food_id.MODEL,
-                "recognizer": app.config["FOOD_RECOGNIZER"],
-                "candidate_count": len(names),
-                "scores": diagnostics,
-                "result": foods,
-                "needs_confirmation": pending,
-            }))
+        log_recognition(meal_id, capture["source"] if capture else None, image, food_id, foods, pending,
+                        diagnostics, count)
         save_analysis(meal_id, "identified", foods=foods, needs_confirmation=pending,
                       items=previous.get("items") if review else None)
         return (None if pending else foods), image
@@ -1038,7 +1082,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 grouped[key] = grouped.get(key, 0.0) + float(cluster["area_cm2"]) * density
         return grouped, clusters[0]["method"]
 
-    def analyse_served(meal_id, image, foods, food_id, plate_items, previous_items=None):
+    def served_weights(image, foods, food_id, plate_items):
         import cv2
 
         catalog = {food["name"].casefold(): food for food in load_foods(app.config["FOODS"])}
@@ -1049,6 +1093,67 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         except (ValueError, cv2.error):
             grouped, method = {}, None
         grouped = {name: grams for name, grams in grouped.items() if math.isfinite(grams) and grams > 0}
+        return catalog, names, grouped, method
+
+    def serving_weight(food):
+        return next((weight for weight in (food.get("serving_g"), food.get("estimated_serving_g"))
+                     if weight is not None and math.isfinite(weight) and weight > 0), None)
+
+    def button_served_item(food, grams, basis):
+        if grams is None:
+            grams = serving_weight(food)
+            if grams is None and food["id"].startswith("legacy:") and os.path.isfile(app.config["INDB"]):
+                name = food["name"].casefold()
+                candidates = {serving_weight(entry) for entry in meal_catalog.indb_catalog(app.config["INDB"])
+                              if name in (entry["name"].casefold(), entry["alias"].casefold())}
+                candidates.discard(None)
+                if len(candidates) == 1:
+                    grams = candidates.pop()
+            basis = "serving" if grams is not None else None
+        if grams is None:
+            return dict(name=food["name"], food_id=food["id"], grams=None, quantity=None, eaten_pct=None,
+                        kcal=None, protein_g=None, carbs_g=None, fat_g=None)
+        return dict(meal_catalog.portion(food, grams), quantity=basis, eaten_pct=None)
+
+    def save_button_estimate(meal_id, foods, items):
+        complete = all(item["grams"] is not None for item in items)
+        save_analysis(meal_id, "identified", foods=foods, items=items,
+                      method="served_estimate" if complete else "unavailable",
+                      needs_confirmation=not complete, commit=False)
+
+    def reconcile_button_estimates():
+        d = db()
+        with d:
+            d.execute("BEGIN IMMEDIATE")
+            jobs = d.execute(
+                """SELECT a.meal_id, a.foods, a.items
+                   FROM analyses a JOIN esp32_upload_jobs j ON j.capture_id = a.meal_id
+                   JOIN captures c ON c.meal_id = a.meal_id AND c.phase = 'served'
+                   JOIN residents r ON r.id = c.resident_id AND r.id = j.resident_id
+                   LEFT JOIN capture_reviews cr ON cr.meal_id = a.meal_id
+                   LEFT JOIN meals m ON m.capture_id = a.meal_id
+                   WHERE j.status = 'done' AND c.source = ? AND a.status = 'identified'
+                     AND a.method = 'unavailable' AND a.needs_confirmation = 1
+                     AND m.id IS NULL AND coalesce(cr.served_empty, 0) = 0
+                     AND coalesce(cr.draft, '[]') = '[]'""", (esp32_queue.SOURCE,),
+            ).fetchall()
+            if not jobs:
+                return
+            catalog = {f["id"]: f for f in meal_catalog.legacy_catalog(load_foods(app.config["FOODS"]))}
+            for row in jobs:
+                foods, previous = json.loads(row["foods"] or "[]"), json.loads(row["items"] or "[]")
+                if not foods or len(foods) != len(previous):
+                    continue
+                food_ids = ["legacy:" + item["name"].casefold() for item in previous]
+                if any(food_id not in catalog for food_id in food_ids):
+                    continue
+                items = [button_served_item(catalog[food_id], item["grams"], item["quantity"])
+                         for food_id, item in zip(food_ids, previous)]
+                if all(item["grams"] is not None for item in items):
+                    save_button_estimate(row["meal_id"], foods, items)
+
+    def analyse_served(meal_id, image, foods, food_id, plate_items, previous_items=None):
+        catalog, names, grouped, method = served_weights(image, foods, food_id, plate_items)
         items = []
         for name in names:
             food = catalog[name.casefold()]
@@ -1162,7 +1267,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         return eaten_pct
 
     def analyse_locked(meal_id, phase, force=False):
-        if phase == "cleared" and (not app.config["LEGACY_PORTION"] or capture_is_manual(meal_id)):
+        button_capture = esp32_queue.CAPTURE_ID.fullmatch(meal_id)
+        if phase == "served" and button_capture:
+            return  # The button worker records recognition for review.
+        if phase == "cleared" and (button_capture or not app.config["LEGACY_PORTION"] or capture_is_manual(meal_id)):
             refresh_portion_review(meal_id)
             return
         if db().execute("SELECT 1 FROM meals WHERE capture_id = ? AND source IN ('manual', 'scale')",
@@ -1298,6 +1406,115 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             return
         start_analysis_thread(meal_id, reanalyse)
 
+    def publish_button_capture(job, jpeg, size):
+        meal_id = job["capture_id"]
+        folder = Path(capture_folder(meal_id, "served"))
+        if not folder.exists():
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=folder.parent) as staging:
+                meta = glasses_client.save_meal_phase(
+                    staging, meal_id, "served",
+                    {"burst_id": 0, "firmware": esp32_queue.SOURCE, "framesize": size}, [jpeg],
+                )
+                meta["time_utc"] = job["received_at"]
+                staged = Path(staging) / meal_id / "served"
+                (staged / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+                staged.rename(folder)
+        else:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            if meta["fw"] != esp32_queue.SOURCE or meta["meal_id"] != meal_id:
+                raise ValueError("The capture folder belongs to a different source.")
+        store_capture(meta, job["resident_id"], "", esp32_queue.SOURCE, replace=False, commit=False)
+
+    def process_button_upload(job):
+        meal_id = job["capture_id"]
+        jpeg = size = error = None
+        foods, personalized, items = [], [], []
+        status = "identified"
+        try:
+            jpeg = Path(job["image_path"]).read_bytes()
+            with Image.open(io.BytesIO(jpeg)) as photo:
+                size = f"{photo.width}x{photo.height}"
+            tools = analysis_tools()
+            if tools is None:
+                status, error = "unavailable", unavailable_message
+            else:
+                cv2, food_id, plate_items = tools
+                image = cv2.imread(job["image_path"])
+                if image is None:
+                    raise ValueError("Could not decode the button capture.")
+                foods, uncertain, personalized, diagnostics, count = recognize_foods(
+                    meal_id, image, food_id, job["resident_id"],
+                )
+                if foods and not uncertain:
+                    catalog, names, weights, basis = served_weights(image, foods, food_id, plate_items)
+                    entries = meal_catalog.legacy_catalog(catalog[name.casefold()] for name in names)
+                    for name, entry in zip(names, entries):
+                        key = name.casefold()
+                        grams = nutrition(catalog[key], weights[key])["grams"] if key in weights else None
+                        items.append(button_served_item(entry, grams, basis))
+                elif not foods:
+                    error = "No food identified. Review the saved photo."
+                pending = not items or any(item["grams"] is None for item in items)
+                log_recognition(meal_id, esp32_queue.SOURCE, image, food_id, foods, pending, diagnostics, count)
+        except Exception as exc:
+            app.logger.exception("Button capture analysis failed for %s", meal_id)
+            status, error = "error", str(exc) or type(exc).__name__
+
+        def publish():
+            if jpeg is None:
+                return
+            publish_button_capture(job, jpeg, size)
+            review = review_of(meal_id)
+            if (review.get("served_empty")
+                    or db().execute("SELECT 1 FROM meals WHERE capture_id = ?", (meal_id,)).fetchone()):
+                return
+            review_set(meal_id, suggestions=personalized)
+            if status == "identified" and items:
+                save_button_estimate(meal_id, foods, items)
+            else:
+                save_analysis(meal_id, status, foods=foods, error=error, needs_confirmation=True, commit=False)
+
+        # A no-match result is a completed review item. Runtime or model failures can be retried.
+        failure = error if status in {"error", "unavailable"} else None
+        try:
+            esp32_queue.finish(db(), job["upload_id"], job["claim_token"], error=failure, publish=publish)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            app.logger.exception("Could not publish button capture %s", meal_id)
+            esp32_queue.finish(db(), job["upload_id"], job["claim_token"], error=str(exc))
+
+    worker_stop = threading.Event()
+    worker_thread = None
+
+    def run_button_worker():
+        estimates_reconciled = False
+        while not worker_stop.is_set():
+            try:
+                with app.app_context():
+                    if not estimates_reconciled:
+                        reconcile_button_estimates()
+                        estimates_reconciled = True
+                    job = claim_esp32_upload()
+                    if job is not None:
+                        with esp32_queue.keep_lease(app, job):
+                            process_button_upload(job)
+                        continue
+            except Exception:
+                app.logger.exception("Could not process the ESP32 upload queue")
+            worker_stop.wait(0.5)
+
+    def start_button_worker():
+        nonlocal worker_thread
+        if worker_thread is None or not worker_thread.is_alive():
+            worker_stop.clear()
+            worker_thread = threading.Thread(target=run_button_worker, name="esp32-upload-worker", daemon=True)
+            worker_thread.start()
+
+    def stop_button_worker():
+        worker_stop.set()
+        if worker_thread is not None:
+            worker_thread.join()
+
     def capture_rows(rid=None, *, include_unassigned=False):
         sync_captures()
         q = ("SELECT c.*, r.id AS owner_id, r.name AS resident, linked.served_g AS recorded_served_g, "
@@ -1317,7 +1534,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if rid is not None:
             q += " WHERE r.id = ?"
             if include_unassigned:
-                q += " OR (c.resident_id IS NULL AND linked.id IS NULL)"
+                q += " OR (c.resident_id IS NULL AND linked.id IS NULL AND c.source <> 'esp32-button')"
         q += " ORDER BY c.created DESC"
         meals = {}
         for c in db().execute(q, (rid,) if rid else ()):
@@ -1335,7 +1552,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             elif c["analysis_status"] is not None:
                 status = c["analysis_status"]
                 method = c["analysis_method"]
-                if status == "identified" and c["needs_confirmation"]:
+                if status == "identified" and method == "served_estimate":
+                    status = "served_estimate"
+                elif status == "identified" and c["needs_confirmation"]:
                     status = "weight_required" if method == "unavailable" else "confirmation_required"
                 m["analysis"] = {"updated": c["analysis_updated"],
                                  "status": status,
@@ -1345,6 +1564,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                  "protein_g": c["analysis_protein_g"], "kcal": c["analysis_kcal"],
                                  "carbs_g": c["analysis_carbs_g"], "fat_g": c["analysis_fat_g"],
                                  "grams": c["analysis_grams"], "error": c["analysis_error"]}
+                if status == "served_estimate":
+                    for key in ("grams", "kcal", "protein_g", "carbs_g", "fat_g"):
+                        m["analysis"][key] = meal_catalog.total(m["analysis"]["items"], key)
             m["resident"] = m["resident"] or c["resident"]
             m["resident_id"] = m["resident_id"] or c["owner_id"]
             m["label"] = m["label"] or c["label"]
@@ -1374,24 +1596,21 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         return jsonify(capture_rows())
 
     def manual_items(form, catalog, review=None, saved=None):
-        ids, amounts = form.getlist("food_id"), form.getlist("grams")
-        if review is not None and not amounts:
-            amounts = [""] * len(ids)
-        if not 1 <= len(ids) <= 100 or len(ids) != len(amounts):
-            raise ValueError("Enter at least one food and a consumed weight for each item.")
+        ids = form.getlist("food_id")
+        if not 1 <= len(ids) <= 100:
+            raise ValueError("Enter between one and 100 food items.")
         if any(food_id not in catalog for food_id in ids):
             raise ValueError("Select each food from the catalog.")
-        portions = portion_review.quantities(form, len(ids), review.get("estimate", {}), saved) if review is not None else []
+        portions = portion_review.quantities(form, len(ids), (review or {}).get("estimate", {}), saved)
         if review and review.get("cleared_empty") and any((part["remaining_g"] or 0) > 0 for part in portions):
             raise ValueError("Clear the empty leftovers confirmation before entering remaining food.")
-        grams = [part["consumed_g"] for part in portions] if portions else [
-            meal_catalog.number(weight, "Consumed weight", required=True, minimum=.001) for weight in amounts]
-        return [meal_catalog.portion(catalog[food_id], weight) for food_id, weight in zip(ids, grams)], portions
+        return [meal_catalog.portion(catalog[food_id], part["consumed_g"])
+                for food_id, part in zip(ids, portions)], portions
 
     @app.post("/api/meals/micronutrient-preview")
     def micronutrient_preview():
         try:
-            items, _ = manual_items(request.form, {food["id"]: food for food in food_catalog()}, {})
+            items, _ = manual_items(request.form, {food["id"]: food for food in food_catalog()})
         except ValueError as error:
             return jsonify(error=str(error)), 400
         return jsonify(items=[item["micronutrients"] for item in items],
@@ -1452,9 +1671,18 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 initial = [{"id": food_id} for food_id in dict.fromkeys(exact[name] for name in named_foods)]
         if capture and not meal and not initial:
             analysis = analysis_data(capture["meal_id"]) or {}
-            if analysis.get("status") == "identified" and analysis.get("method") == "unavailable":
-                initial = [{"id": food_id} for food in analysis["foods"]
-                           if (food_id := "legacy:" + food["name"].casefold()) in by_id]
+            if analysis.get("status") == "identified" and analysis.get("method") in ("unavailable", "served_estimate"):
+                estimates = ({item["name"].casefold(): item for item in analysis.get("items") or []}
+                             if capture["source"] == esp32_queue.SOURCE else {})
+                for food in analysis["foods"]:
+                    name = food["name"].casefold()
+                    food_id = "legacy:" + name
+                    if food_id in by_id:
+                        item = estimates.get(name, {})
+                        row = {"id": food_id}
+                        if item:
+                            row.update(served_g=item["grams"], method=item["quantity"])
+                        initial.append(row)
         return dict(capture=capture, initial=initial, label=label, suggestions=suggestions, review=review,
                     catalog=[{key: value for key, value in food.items() if key != "micronutrients"} for food in catalog])
 
@@ -1471,6 +1699,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                     (meal_id,)).fetchone()
                 if capture is None:
                     abort(404)
+                if capture["source"] == esp32_queue.SOURCE and capture["resident_id"] is None:
+                    abort(409, "Assign this button capture to a resident before recording it.")
                 linked = d.execute("SELECT * FROM meals WHERE capture_id = ?", (meal_id,)).fetchone()
                 rid = (linked["resident_id"] if linked else capture["resident_id"]) or profile_id(
                     commit=request.method == "GET")
@@ -1481,7 +1711,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     if review and review.get("served_empty"):
                         raise ValueError("Clear the empty served plate confirmation before recording food.")
                     by_id = {food["id"]: food for food in food_catalog()}
-                    if capture and not linked and request.form.get("save_draft") == "yes":
+                    if request.form.get("save_draft") == "yes":
+                        if not capture or linked:
+                            raise ValueError("A served estimate can only be saved before intake is confirmed.")
                         food_ids = request.form.getlist("food_id")
                         amounts = request.form.getlist("served_weight") or [""] * len(food_ids)
                         if not 1 <= len(food_ids) <= 100 or len(food_ids) != len(amounts) or any(
@@ -1490,6 +1722,19 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             raise ValueError("Choose the foods served before saving them for later.")
                         draft = [{"id": food_id, "served_g": meal_catalog.number(weight, "Served weight")}
                                  for food_id, weight in zip(food_ids, amounts)]
+                        if capture["source"] == esp32_queue.SOURCE:
+                            bases = request.form.getlist("portion_basis") or [""] * len(draft)
+                            if len(bases) != len(draft):
+                                raise ValueError("Enter quantities separately for each food.")
+                            served_items = [
+                                button_served_item(by_id[row["id"]], row["served_g"],
+                                                   basis if basis in SERVED_WEIGHT_ESTIMATES else "manual")
+                                for row, basis in zip(draft, bases)
+                            ]
+                            draft = [dict(id=item["food_id"], served_g=item["grams"], method=item["quantity"])
+                                     for item in served_items]
+                            save_button_estimate(meal_id, [{"name": item["name"], "score": None}
+                                                          for item in served_items], served_items)
                         review_set(meal_id, draft=draft)
                         d.execute("UPDATE captures SET resident_id = coalesce(resident_id, ?), label = ? WHERE meal_id = ?",
                                   (rid, request.form.get("label", "").strip() or capture["label"], meal_id))
@@ -1513,6 +1758,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             raise ValueError("This meal has changed. Reopen the entry and try again.")
                         saved = [current_weights.get(item_id) for item_id in item_ids]
                     items, portions = manual_items(request.form, by_id, review, saved)
+                    if capture and capture["source"] == esp32_queue.SOURCE:
+                        for part, basis in zip(portions, request.form.getlist("portion_basis")):
+                            if part["served_g"] is not None and basis in SERVED_WEIGHT_ESTIMATES:
+                                part["served_basis"] = basis
                     remember = request.form.get("remember_food") == "yes"
                     if remember and (not capture or len(items) != 1):
                         raise ValueError("Only a photo confirmed to show one food can be remembered.")
@@ -1532,8 +1781,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 except ValueError as error:
                     return jsonify(error=str(error)), 400
                 grams = sum(item["grams"] for item in items)
-                served_grams = sum(part["served_g"] for part in portions) if portions and all(
-                    part["served_g"] is not None for part in portions) else grams
+                served_grams = sum(part["served_g"] if part["served_g"] is not None else
+                                   part["consumed_g"] + (part["remaining_g"] or 0) for part in portions)
                 uneaten_grams = max(0.0, round(served_grams - grams, 6))
                 photo_dir = None
                 message = None
@@ -1554,9 +1803,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             for old, part in zip(previous, portions):
                                 if all(old[key] == part[key] for key in ("served_g", "remaining_g", "consumed_g")):
                                     part["method"] = old["method"]
-                        for item, part in zip(items, portions):
-                            item["quantity"] = part["method"]
-                        review_set(meal_id, portions=portions, draft=[])
+                                    if old.get("served_basis"):
+                                        part.setdefault("served_basis", old["served_basis"])
                         if len(items) == 1:
                             d.execute("DELETE FROM food_memory WHERE capture_id = ? AND food_id != ?",
                                       (meal_id, items[0]["food_id"]))
@@ -1574,6 +1822,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             except Exception:
                                 app.logger.exception("Could not remember food photo %s", meal_id)
                                 message = "Meal saved. The food photo could not be remembered."
+                    for item, part in zip(items, portions):
+                        item["quantity"] = part["method"]
+                    if meal_id:
+                        review_set(meal_id, portions=portions, draft=[])
                     if linked:
                         d.execute("UPDATE meals SET label = ?, served_g = ?, left_g = ?, "
                                   "source = 'manual' WHERE id = ?", (label, served_grams, uneaten_grams, linked["id"]))
@@ -1703,7 +1955,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             current = analysis_data(meal_id)
             if not current or not current["needs_confirmation"] or capture_is_manual(meal_id):
                 abort(409, "This capture is not awaiting confirmation.")
-            if not estimate and (not app.config["LEGACY_PORTION"] or not food["id"].startswith("legacy:")):
+            if esp32_queue.CAPTURE_ID.fullmatch(meal_id) or (
+                not estimate and (not app.config["LEGACY_PORTION"] or not food["id"].startswith("legacy:"))
+            ):
                 return redirect(url_for("manual_meal", meal_id=meal_id, food=food["id"]))
             name = food["id"].removeprefix("legacy:")
             tools = analysis_tools()
@@ -1730,7 +1984,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             abort(409, "The served plate was confirmed empty.")
         if (analysis_data(meal_id) or {}).get("needs_confirmation"):
             abort(409, "Confirm the food before recording this capture.")
-        if not app.config["LEGACY_PORTION"]:
+        if esp32_queue.CAPTURE_ID.fullmatch(meal_id) or not app.config["LEGACY_PORTION"]:
             return redirect(url_for("manual_meal", meal_id=meal_id))
         bursts = {row["phase"]: row for row in db().execute(
             "SELECT * FROM captures WHERE meal_id = ? AND phase IN ('served', 'cleared')", (meal_id,))}
@@ -1799,6 +2053,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.post("/capture/m/<meal_id>/analyse")
     def capture_analyse(meal_id):
+        if esp32_queue.CAPTURE_ID.fullmatch(meal_id):
+            if not esp32_queue.retry(db(), meal_id):
+                abort(409, "Only failed button captures with an assigned resident can be retried.")
+            return redirect(url_for("capture_detail", meal_id=meal_id, retry=1))
         if not MEAL_ID.match(meal_id) or db().execute("SELECT 1 FROM captures WHERE meal_id = ?", (meal_id,)).fetchone() is None:
             abort(404)
         dispatch_reanalysis(meal_id)
@@ -1819,7 +2077,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     def capture_delete(meal_id):
         if not MEAL_ID.match(meal_id):
             abort(404)
-        shutil.rmtree(os.path.join(app.config["MEALS"], meal_id), ignore_errors=True)
+        folder = os.path.join(app.config["MEALS"], meal_id)
+        button_capture = esp32_queue.CAPTURE_ID.fullmatch(meal_id)
+        if button_capture:
+            db().execute("DELETE FROM esp32_upload_jobs WHERE capture_id = ?", (meal_id,))
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
         db().execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE capture_id = ?)",
                      (meal_id,))
         db().execute("DELETE FROM meals WHERE capture_id = ?", (meal_id,))
@@ -1828,6 +2091,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         db().execute("DELETE FROM capture_reviews WHERE meal_id = ?", (meal_id,))
         db().execute("DELETE FROM food_memory WHERE capture_id = ?", (meal_id,))
         db().commit()
+        if button_capture:
+            shutil.rmtree(folder, ignore_errors=True)
         return redirect(url_for("capture"))
 
     @app.post("/capture/m/<meal_id>/empty/<phase>")
@@ -1990,7 +2255,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.post("/capture/esp32/upload")
     def esp32_upload():
-        """Receive a standalone hardware JPEG without creating a meal capture."""
+        """Store a hardware JPEG and register it for later analysis."""
         try:
             sender = ip_address(request.remote_addr)
         except ValueError:
@@ -2038,22 +2303,34 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         received_at = datetime.now(timezone.utc)
         filename = f"esp32-{received_at:%Y%m%dT%H%M%S.%fZ}-{uuid4().hex}.jpg"
         folder = Path(app.config["MEALS"]) / ".incoming" / "esp32"
+        image_path = folder / filename
         temporary_path = None
         try:
             folder.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as temporary:
                 temporary_path = Path(temporary.name)
                 temporary.write(jpeg)
-            temporary_path.replace(folder / filename)
+            esp32_queue.journal_upload(image_path)
+            temporary_path.replace(image_path)
         except OSError:
-            if temporary_path is not None:
+            for path in (temporary_path, esp32_queue.journal_path(image_path)):
+                if path is None:
+                    continue
                 try:
-                    temporary_path.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 except OSError:
-                    app.logger.exception("Could not clean up the temporary ESP32 upload")
+                    app.logger.exception("Could not clean up an unpublished ESP32 upload")
             app.logger.exception("Could not save ESP32 upload")
             return jsonify(error="The server could not save the JPEG."), 500
-        return jsonify(filename=filename, received_at=received_at.isoformat(), bytes=len(jpeg)), 201
+        receipt = dict(filename=filename, received_at=received_at.isoformat(), bytes=len(jpeg))
+        try:
+            warning = esp32_queue.register(db(timeout=0.25, recover_esp32=False), image_path)
+            if warning:
+                receipt["warning"] = f"ESP32 photo saved and awaiting resident assignment. {warning}"
+                app.logger.warning("ESP32 JPEG %s is awaiting assignment. %s", filename, warning)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            app.logger.exception("ESP32 JPEG saved. Registration will be retried for %s", filename)
+        return jsonify(receipt), 201
 
     @app.get("/capture/meals/<meal_id>/<phase>/<name>")
     def meal_frame(meal_id, phase, name):
@@ -2084,6 +2361,11 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.jinja_env.globals.update(LOW_MEAL_PCT=LOW_MEAL_PCT, LOW_STREAK=LOW_STREAK)
     app.record_meal = record_meal
     app.db = db
+    app.claim_esp32_upload = claim_esp32_upload
+    app.start_esp32_worker = start_button_worker
+    app.stop_esp32_worker = stop_button_worker
+    if start_esp32_worker and app.config["ANALYSE"] != "off":
+        start_button_worker()
     return app
 
 
@@ -2096,6 +2378,8 @@ def seed(app: Flask, today: date, days: int = 14):
         d.execute("DELETE FROM meals")
         d.execute("DELETE FROM alerts")
         d.execute("DELETE FROM contacts")
+        for resident_row in d.execute("SELECT id FROM residents").fetchall():
+            esp32_queue.clear_resident(d, resident_row["id"])
         d.execute("DELETE FROM residents")
         d.execute("UPDATE captures SET resident_id = NULL")
         resident_id = d.execute(
@@ -2133,7 +2417,9 @@ if __name__ == "__main__":
     ap.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow other devices on the network (no login)")
     ap.add_argument("--glasses", help="camera glasses IP/hostname (default: assistvision-glasses.local)")
     a = ap.parse_args()
-    application = create_app(glasses=a.glasses)
+    application = create_app(glasses=a.glasses, start_esp32_worker=False)
     if a.seed:
         seed(application, date.today())
+    if application.config["ANALYSE"] != "off":
+        application.start_esp32_worker()
     application.run(host=a.host, port=a.port)

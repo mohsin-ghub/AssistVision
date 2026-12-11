@@ -1,5 +1,53 @@
 # AssistVision project status
 
+## 11 December 2026 · Task 8 complete · Automatic Food Recognition and Dashboard Integration
+
+- The project owner reported passing the remaining physical ESP32-CAM tests in Station mode. Verification covered automatic recognition, Dashboard and Pending Review routing, meal weight confirmation, background processing with the browser closed, and restart behavior.
+- Flask reads the resident table when it registers an ESP32 upload. If exactly one resident exists, the queue uses that resident's SQLite ID. Startup requires no `ESP32_RESIDENT_ID`, hardcoded ID, or seed flag. With zero or multiple residents, Flask preserves the original JPEG, leaves the job in `awaiting_assignment`, and explains the issue in the HTTP 201 receipt, Flask log, and Dashboard. Two isolated launches without the environment variable processed new uploads for resident 42.
+- Remaining and consumed weights are optional. For each food, explicit confirmation uses an entered consumed weight when supplied, subtracts remaining weight from served weight when both are supplied, or counts the full served weight when both optional fields are blank. Direct consumed entry works without served weight, and explicit zero is valid. The editor and live preview reject negative, excessive, and inconsistent weights.
+- The worker publishes estimated served nutrition or routes the capture to Pending Review. **Save served estimate** updates the draft without recording intake. **Confirm and save meal nutrition** records actual intake, and editing a linked capture preserves the meal ID. The recovered 5,112-byte and 5,432-byte captures were verified in Pending Review with their original JPEGs, served copies, and linked records preserved.
+- The offline suite passed **118 tests and 16 subtests** with one existing experiment warning. It covers queue recovery, assignment, weight combinations, zero and invalid weights, multi-food editing, and ESP32 estimate-only saves. An isolated Chrome run verified the live nutrition preview.
+
+### Pending work outside Task 8
+
+- Task 3 still covers camera quality and focus optimization.
+- Task 7 Extension still covers portable networking and automatic server discovery.
+- Automatic JPEG transfer in AP mode remains pending.
+- Battery integration, deep sleep, and spectacle mounting remain pending.
+
+## Task 8.4 · Estimated served nutrition for button captures
+
+- The project owner confirmed that physical button uploads processed successfully both with the dashboard open and with all browser tabs closed. The two confident apple captures initially entered quantity review because the photos gave no usable weights.
+- Confident button captures now use a supported photo portion estimate when available, then a valid standard serving from the food catalog or an exact food match in the nutrition database. The dashboard lists estimated served nutrition separately from confirmed intake. Missing servings and uncertain or unidentified food remain in Pending Review.
+- The meal editor can correct the food or served weight and recalculate served nutrition. Intake is saved separately through explicit confirmation. Serving and photo estimates leave consumption unconfirmed.
+- The two existing apple captures were updated in place to show 150 g and 78 kcal of estimated served nutrition each. Their capture IDs and original JPEGs were preserved. The original uncertain captures remain in Pending Review, and the live nutrition records were unchanged.
+- The offline suite passed 117 tests and 16 subtests, with one existing experiment warning. An isolated Chrome run verified that the existing dashboard refresh shows served estimates automatically, correcting food and weight updates the same card, and confirming actual intake replaces it with one meal entry.
+
+## Task 8.4 · Dashboard and hardware integration verification
+
+- The Task 8.3 implementation was committed separately as `f9a11a5` on `feature/automatic-food-recognition`. Flask was started on port 5000 with `ESP32_RESIDENT_ID=1` and local model inference. The two previously queued physical JPEGs were processed automatically without opening Capture. Both ranked apple first at low scores of roughly 4.65×10⁻⁷ and 4.21×10⁻⁷ and appeared in resident 1’s Pending Review for food confirmation.
+- The two original JPEGs match the bytes served from their capture entries. Each upload has exactly one served capture and one analysis. Both entries, including their analysis timestamps and image hashes, survived another Flask restart without being processed again. Neither produced a meal or nutrition record.
+- Two additional live button uploads produced 6,451- and 5,779-byte JPEGs at 320×240. Each processed once for resident 1 and appeared in Pending Review as apple with quantities needed. Both image copies match their inbox originals. All four hardware uploads have one capture apiece and no linked nutrition entries.
+- An isolated Chrome test verified the dashboard’s existing automatic refresh, background processing with the dashboard closed, the quantity-needed, food-confirmation and recognition-error states, the failed-photo thumbnail and retry control, and manual food and weight correction. The editor left consumption blank for an estimated serving. Nutrition appeared only after the review supplied quantities. Tests used a temporary database for all manual meal saves.
+- The offline regression suite passed 113 tests and 16 subtests, with one existing experiment warning. The feature branch remains separate from `main`.
+
+## Task 8.3 · Background recognition for physical ESP32-CAM captures
+
+- The normal Flask launch runs a local worker that processes one assigned button upload at a time. HTTP 201 still acknowledges the saved original JPEG before inference. The worker renews its SQLite lease and publishes the result and queue state together. After an interruption, an expired lease can be reclaimed using the same capture ID.
+- The worker uses the existing SigLIP recognizer, food catalog, and photo portion estimators. It saves confident identifications with any supported served-weight estimates, and sends uncertain photos and model suggestions to Pending Review. The original inbox file and an exact copy attached to the capture are retained.
+- Button captures use the existing meal editor to confirm nutrition. At this phase, the editor required consumed weight, both served and remaining weights, or explicit use of an available before-and-after estimate. Task 8.4 added the standard serving fallback for served estimates, and final verification covered optional intake weights.
+- Failed recognition leaves the capture and error available for review and retry. Jobs awaiting resident assignment remain outside the worker. The dashboard uses its existing refresh mechanism. Station mode, camera resolution, and recognition configuration are unchanged. Further physical testing is deferred to Task 8.4.
+- The full offline regression suite passed 113 tests and 16 subtests, with one existing experiment warning. Two simulated button uploads using saved apple JPEGs also ran through the real cached SigLIP model. One entered quantity review and the other entered food confirmation. Both original JPEGs were preserved, and neither created a nutrition record.
+
+## Task 8.2 · Physical ESP32-CAM upload registration and queue
+
+- The existing physical-button endpoint still validates and atomically saves the original JPEG under `data/meals/.incoming/esp32/`. HTTP 201 retains the filename, UTC receipt time, and byte count. Each accepted upload gets a unique ID from its filename and a reserved capture ID for later use by the dashboard workflow. Separate button presses get separate IDs even if their JPEG bytes match.
+- An additive SQLite table stores the upload and capture IDs, original image path, UTC receipt time, resident, status, error, and claim lease. This phase originally used `ESP32_RESIDENT_ID`. The current Task 8 implementation retrieves the sole resident from SQLite. A published JPEG with an incomplete database registration is reconciled from its local recovery journal on the next database access after restart or before a job claim. Older inbox files stay outside the queue.
+- Claims are atomic across SQLite connections. Queued jobs and expired claims are eligible for a new lease, and an expired or replaced claimant cannot settle a job. Failed jobs retain their error and JPEG. This phase stops at registration and queue infrastructure. It creates no dashboard capture rows, runs no recognition, and records no nutrition.
+- The offline regression suite passed 107 tests and 16 subtests, with one existing experiment warning. Queue coverage includes resident assignment and deletion, concurrent claims, lease expiry after restart, preserved failure details, and registration recovery after a SQLite write lock. Migration tests used temporary databases.
+- Hardware smoke test for this phase is to start Flask on port 5000 with the intended resident configured, press the button twice, and confirm two HTTP 201 responses, two inbox JPEGs, and two queued jobs for that resident. Station mode and the existing camera configuration remain in use.
+- Physical verification complete. Two 320×240 uploads of 2,984 and 3,122 bytes returned HTTP 201. Independent SQLite connections confirmed two distinct queued jobs and capture IDs assigned to resident 1. The original JPEGs decoded successfully.
+
 ## 10 December 2026 · Repository migration and camera verification
 
 - The standalone project uses `mohsin-ghub/AssistVision` on `main`. The runtime database, captured JPEGs, and device configuration stay local and are excluded from Git.
