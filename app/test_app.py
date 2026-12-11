@@ -1169,6 +1169,102 @@ def test_manual_meal_catalog_custom_food_photos_and_restart():
             assert supplied.json["id"].encode() in c.get(url).data
 
 
+def test_manual_weight_combinations_match_preview_and_saved_nutrition():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        app = create_app(root / "care.db", today=TODAY, meals_root=root / "photos")
+        c = app.test_client()
+        assert c.get("/").status_code == 302
+        url = "/r/1/meals/new"
+        page = c.get(url).text
+        assert "full served portion as consumed" in page
+        assert "Remaining weight (g, optional)" in page and "Consumed weight (g, optional)" in page
+        food = c.post("/api/custom-foods", data={"name": "Test meal food", "serving_g": "100", "kcal": "100",
+                      "micro_name": "Iron", "micro_unit": "mg", "micro_value": "100"}).json
+        cases = [
+            (("100", "", ""), (100, 0, 100)),
+            (("100", "25", ""), (100, 25, 75)),
+            (("100", "", "35"), (100, 65, 35)),
+            (("100", "25", "75"), (100, 25, 75)),
+            (("", "", "35"), (35, 0, 35)),
+            (("", "25", "35"), (60, 25, 35)),
+            (("100", "", "0"), (100, 100, 0)),
+            (("100", "100", "0"), (100, 100, 0)),
+            (("100", "0", ""), (100, 0, 100)),
+            (("0", "", ""), (0, 0, 0)),
+            (("", "", "0"), (0, 0, 0)),
+            (("0.3", "0.2", "0.1"), (0.3, 0.2, 0.1)),
+            (("", "25", ""), None),
+            (("", "", ""), None),
+            (("-1", "", ""), None),
+            (("100", "-1", ""), None),
+            (("100", "", "-1"), None),
+            (("100", "101", ""), None),
+            (("100", "", "101"), None),
+            (("0", "0", "1"), None),
+            (("100", "25", "60"), None),
+            (("100", "25", "80"), None),
+            (("inf", "", ""), None),
+            (("1000001", "", ""), None),
+        ]
+        for index, ((served, remaining, consumed), expected) in enumerate(cases):
+            form = dict(food_id=food["id"], served_at=f"{TODAY}T12:00", label=f"Case {index}",
+                        served_weight=served, remaining_weight=remaining, grams=consumed)
+            preview = c.post("/api/meals/micronutrient-preview", data=form)
+            saved = c.post(url, data=form)
+            assert preview.status_code == saved.status_code == (400 if expected is None else 200), form
+            if expected is None:
+                assert preview.json == saved.json
+            else:
+                assert preview.json["total"][0]["value"] == expected[2]
+                with app.app_context():
+                    row = app.db().execute("SELECT m.served_g, m.left_g, i.grams, i.kcal FROM meals m "
+                                           "JOIN meal_items i ON i.meal_id=m.id WHERE m.label=?",
+                                           (form["label"],)).fetchone()
+                    assert tuple(row) == (*expected, expected[2])
+        with app.app_context():
+            assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == sum(
+                expected is not None for _, expected in cases)
+
+
+def test_manual_meal_with_photo_calculates_and_edits_each_food_independently():
+    from PIL import Image
+    from werkzeug.datastructures import MultiDict
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        app = create_app(root / "care.db", today=TODAY, meals_root=root / "photos")
+        c = app.test_client()
+        assert c.get("/").status_code == 302
+        photo = BytesIO()
+        Image.new("RGB", (32, 24), "green").save(photo, format="JPEG")
+        photo.seek(0)
+        form = MultiDict({"food_id": ["legacy:apple", "legacy:banana", "legacy:idli"],
+                          "served_weight": ["100", "120", ""], "remaining_weight": ["", "30", ""],
+                          "grams": ["", "", "0"], "served_at": f"{TODAY}T12:00"})
+        form.add("photos", (photo, "meal.jpg"))
+        response = c.post("/r/1/meals/new", data=form)
+        assert response.status_code == 200, response.json
+        with app.app_context():
+            db = app.db()
+            meal_id, capture_id, served, left = db.execute("SELECT id,capture_id,served_g,left_g FROM meals").fetchone()
+            assert (served, left) == (220, 30)
+            items = db.execute("SELECT id,grams FROM meal_items ORDER BY id").fetchall()
+            assert [item["grams"] for item in items] == [100, 90, 0]
+        capture = "/capture/m/" + capture_id
+        detail = c.get(capture).text
+        assert "Served 120 g" in detail and "Remaining 30 g" in detail
+        form = MultiDict({"food_id": ["legacy:apple", "legacy:banana", "legacy:idli"],
+                          "meal_item_id": [str(item["id"]) for item in items],
+                          "served_weight": ["60", "", ""], "remaining_weight": ["", "", ""],
+                          "grams": ["", "30", ""]})
+        assert c.post(capture + "/manual", data=form).status_code == 200
+        with app.app_context():
+            db = app.db()
+            assert [tuple(row) for row in db.execute("SELECT id,served_g,left_g FROM meals")] == [(meal_id, 90, 0)]
+            assert [row[0] for row in db.execute("SELECT grams FROM meal_items ORDER BY id")] == [60, 30, 0]
+
+
 def test_manual_correction_updates_confident_capture_and_survives_reanalysis():
     from unittest.mock import patch
     import cv2

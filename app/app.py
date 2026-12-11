@@ -149,7 +149,6 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.config["TODAY"] = today
     app.config["MEALS"] = meals_root or os.environ.get("MEALS_ROOT", os.path.join(ROOT, "data", "meals"))
     app.config["ESP32_UPLOAD_TOKEN"] = esp32_upload_token()
-    app.config["ESP32_RESIDENT_ID"] = os.environ.get("ESP32_RESIDENT_ID")
     app.config["GLASSES"] = glasses or os.environ.get("GLASSES_HOST", "assistvision-glasses.local")
     app.config["FOODS"] = os.environ.get("FOODS_CSV", os.path.join(ROOT, "data", "foods.csv"))
     app.config["INDB"] = os.environ.get("INDB_CSV", os.path.join(ROOT, "data", "nutrition_database.csv"))
@@ -691,7 +690,11 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                      "pct": min(100, round(100 * (totals_day[key] or 0) / targets[key]))}
                     for key, label, unit in (("kcal", "Calories", "kcal"), ("protein_g", "Protein", "g"),
                                              ("carbs_g", "Carbs", "g"), ("fat_g", "Fat", "g"))]
+        assignment_warnings = db().execute(
+            "SELECT DISTINCT error FROM esp32_upload_jobs WHERE status = 'awaiting_assignment' ORDER BY error"
+        ).fetchall()
         return {"day": selected.isoformat(), "meals": day_meals, "pending_count": pending_count,
+                "assignment_warnings": assignment_warnings,
                 "served_estimates": served_estimates,
                 "totals": totals_day, "progress": progress,
                 "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
@@ -1593,24 +1596,21 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         return jsonify(capture_rows())
 
     def manual_items(form, catalog, review=None, saved=None):
-        ids, amounts = form.getlist("food_id"), form.getlist("grams")
-        if review is not None and not amounts:
-            amounts = [""] * len(ids)
-        if not 1 <= len(ids) <= 100 or len(ids) != len(amounts):
-            raise ValueError("Enter at least one food and a consumed weight for each item.")
+        ids = form.getlist("food_id")
+        if not 1 <= len(ids) <= 100:
+            raise ValueError("Enter between one and 100 food items.")
         if any(food_id not in catalog for food_id in ids):
             raise ValueError("Select each food from the catalog.")
-        portions = portion_review.quantities(form, len(ids), review.get("estimate", {}), saved) if review is not None else []
+        portions = portion_review.quantities(form, len(ids), (review or {}).get("estimate", {}), saved)
         if review and review.get("cleared_empty") and any((part["remaining_g"] or 0) > 0 for part in portions):
             raise ValueError("Clear the empty leftovers confirmation before entering remaining food.")
-        grams = [part["consumed_g"] for part in portions] if portions else [
-            meal_catalog.number(weight, "Consumed weight", required=True, minimum=.001) for weight in amounts]
-        return [meal_catalog.portion(catalog[food_id], weight) for food_id, weight in zip(ids, grams)], portions
+        return [meal_catalog.portion(catalog[food_id], part["consumed_g"])
+                for food_id, part in zip(ids, portions)], portions
 
     @app.post("/api/meals/micronutrient-preview")
     def micronutrient_preview():
         try:
-            items, _ = manual_items(request.form, {food["id"]: food for food in food_catalog()}, {})
+            items, _ = manual_items(request.form, {food["id"]: food for food in food_catalog()})
         except ValueError as error:
             return jsonify(error=str(error)), 400
         return jsonify(items=[item["micronutrients"] for item in items],
@@ -1711,7 +1711,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     if review and review.get("served_empty"):
                         raise ValueError("Clear the empty served plate confirmation before recording food.")
                     by_id = {food["id"]: food for food in food_catalog()}
-                    if capture and not linked and request.form.get("save_draft") == "yes":
+                    if request.form.get("save_draft") == "yes":
+                        if not capture or linked:
+                            raise ValueError("A served estimate can only be saved before intake is confirmed.")
                         food_ids = request.form.getlist("food_id")
                         amounts = request.form.getlist("served_weight") or [""] * len(food_ids)
                         if not 1 <= len(food_ids) <= 100 or len(food_ids) != len(amounts) or any(
@@ -1755,14 +1757,6 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                 or any(item_id not in current_weights for item_id in used_ids)):
                             raise ValueError("This meal has changed. Reopen the entry and try again.")
                         saved = [current_weights.get(item_id) for item_id in item_ids]
-                    if capture and not linked and capture["source"] == esp32_queue.SOURCE:
-                        bases = request.form.getlist("portion_basis")
-                        consumed = request.form.getlist("grams")
-                        if any(
-                            basis in SERVED_WEIGHT_ESTIMATES and (index >= len(consumed) or not consumed[index].strip())
-                            for index, basis in enumerate(bases)
-                        ):
-                            raise ValueError("Enter consumed weight, or replace the served estimate with a measured weight.")
                     items, portions = manual_items(request.form, by_id, review, saved)
                     if capture and capture["source"] == esp32_queue.SOURCE:
                         for part, basis in zip(portions, request.form.getlist("portion_basis")):
@@ -1787,8 +1781,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 except ValueError as error:
                     return jsonify(error=str(error)), 400
                 grams = sum(item["grams"] for item in items)
-                served_grams = sum(part["served_g"] for part in portions) if portions and all(
-                    part["served_g"] is not None for part in portions) else grams
+                served_grams = sum(part["served_g"] if part["served_g"] is not None else
+                                   part["consumed_g"] + (part["remaining_g"] or 0) for part in portions)
                 uneaten_grams = max(0.0, round(served_grams - grams, 6))
                 photo_dir = None
                 message = None
@@ -1811,9 +1805,6 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                     part["method"] = old["method"]
                                     if old.get("served_basis"):
                                         part.setdefault("served_basis", old["served_basis"])
-                        for item, part in zip(items, portions):
-                            item["quantity"] = part["method"]
-                        review_set(meal_id, portions=portions, draft=[])
                         if len(items) == 1:
                             d.execute("DELETE FROM food_memory WHERE capture_id = ? AND food_id != ?",
                                       (meal_id, items[0]["food_id"]))
@@ -1831,6 +1822,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             except Exception:
                                 app.logger.exception("Could not remember food photo %s", meal_id)
                                 message = "Meal saved. The food photo could not be remembered."
+                    for item, part in zip(items, portions):
+                        item["quantity"] = part["method"]
+                    if meal_id:
+                        review_set(meal_id, portions=portions, draft=[])
                     if linked:
                         d.execute("UPDATE meals SET label = ?, served_g = ?, left_g = ?, "
                                   "source = 'manual' WHERE id = ?", (label, served_grams, uneaten_grams, linked["id"]))
@@ -2315,7 +2310,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             with NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as temporary:
                 temporary_path = Path(temporary.name)
                 temporary.write(jpeg)
-            esp32_queue.journal_upload(image_path, app.config["ESP32_RESIDENT_ID"])
+            esp32_queue.journal_upload(image_path)
             temporary_path.replace(image_path)
         except OSError:
             for path in (temporary_path, esp32_queue.journal_path(image_path)):
@@ -2327,11 +2322,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     app.logger.exception("Could not clean up an unpublished ESP32 upload")
             app.logger.exception("Could not save ESP32 upload")
             return jsonify(error="The server could not save the JPEG."), 500
+        receipt = dict(filename=filename, received_at=received_at.isoformat(), bytes=len(jpeg))
         try:
-            esp32_queue.register(db(timeout=0.25, recover_esp32=False), image_path)
+            warning = esp32_queue.register(db(timeout=0.25, recover_esp32=False), image_path)
+            if warning:
+                receipt["warning"] = f"ESP32 photo saved and awaiting resident assignment. {warning}"
+                app.logger.warning("ESP32 JPEG %s is awaiting assignment. %s", filename, warning)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             app.logger.exception("ESP32 JPEG saved. Registration will be retried for %s", filename)
-        return jsonify(filename=filename, received_at=received_at.isoformat(), bytes=len(jpeg)), 201
+        return jsonify(receipt), 201
 
     @app.get("/capture/meals/<meal_id>/<phase>/<name>")
     def meal_frame(meal_id, phase, name):

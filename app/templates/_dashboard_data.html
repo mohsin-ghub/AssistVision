@@ -1,4 +1,10 @@
 {% set t = day_data.totals %}
+{% if day_data.assignment_warnings %}
+<div class="alert" role="status">
+  ESP32 photos were saved and are awaiting resident assignment. Automatic assignment requires exactly one resident.
+  {% for row in day_data.assignment_warnings %}{% if row.error %}{{ row.error }} {% endif %}{% endfor %}
+</div>
+{% endif %}
 <div class="goals">
   {% for p in day_data.progress %}
   <div class="goal goal-{{ p.key }}">

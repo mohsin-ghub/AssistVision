@@ -5,6 +5,7 @@
   const form = $("mealForm");
   const previewUrl = form.dataset.preview;
   const buttonCapture = form.hasAttribute("data-button-capture");
+  const clearedEmpty = form.hasAttribute("data-cleared-empty");
   const suggested = JSON.parse($("suggestedFoods").textContent)
     .map(name => foods.get("legacy:" + name.toLowerCase())).filter(Boolean);
   const personal = JSON.parse($("personalFoods").textContent).map(id => foods.get(id)).filter(Boolean);
@@ -69,6 +70,46 @@
     }, 180);
   }
 
+  function previewWeight(row) {
+    const inputs = ["served_weight", "remaining_weight", "grams"].map(name => row.querySelector(`[name=${name}]`));
+    if (inputs.some(input => !input.validity.valid)) {
+      return {error: "Enter weights between 0 and 1,000,000 g."};
+    }
+    const [served, remaining, consumed] = inputs.map(input => input.value === "" ? null : input.valueAsNumber);
+    if (served !== null && remaining !== null && remaining > served) {
+      return {error: "Remaining weight exceeds served weight. Include any additional servings."};
+    }
+    if (estimate?.checked) {
+      if (served === null || remaining !== null || consumed !== null) {
+        return {error: "To use the image estimate, enter served weight and leave remaining and consumed weights blank."};
+      }
+      const estimated = served * (1 - Number(estimate.dataset.remaining) / 100);
+      const grams = Math.min(served, Math.floor(estimated * 1000 + 0.5) / 1000);
+      if (clearedEmpty && grams < served) return {error: "Clear the empty leftovers confirmation before entering remaining food."};
+      return {grams, description: "Estimated consumed "};
+    }
+    const keepSaved = served === null && consumed === null || (row.dataset.savedWithDiscard &&
+      served === Number(row.dataset.savedServed) && consumed === Number(row.dataset.savedConsumed));
+    if (clearedEmpty && (remaining > 0 || (remaining === null && keepSaved && Number(row.dataset.savedRemaining) > 0))) {
+      return {error: "Clear the empty leftovers confirmation before entering remaining food."};
+    }
+    if (consumed !== null) {
+      if (served !== null && consumed > served) return {error: "Consumed weight exceeds served weight."};
+      if (served !== null && remaining !== null && Math.abs(served - remaining - consumed) > 1e-6) {
+        return {error: "Consumed weight must equal served weight minus remaining weight when all three are entered."};
+      }
+      return {grams: consumed};
+    }
+    if (served !== null) {
+      return {grams: remaining === null ? served : served - remaining,
+              description: remaining === null ? "Full serving on confirmation " : "Consumed from measured weights "};
+    }
+    if (remaining === null && row.dataset.savedConsumed !== undefined) {
+      return {grams: Number(row.dataset.savedConsumed), description: "Saved consumed "};
+    }
+    return {error: "Enter a served or consumed weight for each food."};
+  }
+
   function recalculate() {
     for (const checkbox of [estimate, remember].filter(Boolean)) {
       checkbox.disabled = list.children.length !== 1;
@@ -77,26 +118,10 @@
     const items = Array.from(list.children, row => {
       const selected = foods.get(row.querySelector(".food-choice").value);
       if (list.children.length > 1) row.clearPhotoEstimate();
-      const rawWeight = row.querySelector("[name=grams]").valueAsNumber;
-      let served = row.querySelector("[name=served_weight]")?.valueAsNumber ?? NaN;
-      const left = row.querySelector("[name=remaining_weight]")?.valueAsNumber ?? NaN;
-      if (!estimate?.checked && !Number.isFinite(served)) served = Number(row.dataset.savedServed);
-      let weight = rawWeight;
-      let description = "";
-      if (estimate?.checked && served >= 0 && !Number.isFinite(left) && !Number.isFinite(weight)) {
-        weight = Math.round(served * (1 - Number(estimate.dataset.remaining) / 100) * 1000) / 1000;
-        description = "Estimated consumed ";
-      } else if (!Number.isFinite(weight) && served >= left && left >= 0) {
-        weight = served - left;
-        description = "Consumed from measured weights ";
-      } else if (!estimate?.checked && !Number.isFinite(weight) && row.dataset.savedConsumed !== undefined) {
-        weight = Number(row.dataset.savedConsumed);
-        description = "Saved consumed ";
-      }
-      const grams = selected && weight >= (previewUrl ? 0 : .001) ? weight : null;
+      const {grams = null, description, error} = selected ? previewWeight(row) : {};
       const values = Object.fromEntries(Object.keys(fields).map(key => [key,
         grams == null || selected[key] == null ? null : selected[key] * grams / selected.reference_g]));
-      row.querySelector(".food-nutrition").textContent = grams == null ? "" :
+      row.querySelector(".food-nutrition").textContent = grams == null ? error || "" :
         (description ? description + format.format(grams) + " g · " : "") + nutrients(values);
       row.querySelector(".food-source").textContent = selected?.nutrition_source || "";
       row.querySelector(".remove-food").disabled = list.children.length === 1;
@@ -121,32 +146,33 @@
     const portionSource = row.querySelector(".portion-source");
     const itemId = row.querySelector("[name=meal_item_id]");
     if (itemId) itemId.value = initial.item_id ?? "";
-    if (initial.grams != null && initial.item_id) row.dataset.savedConsumed = initial.grams;
-    if (initial.served_g != null && initial.item_id) row.dataset.savedServed = initial.served_g;
+    if (initial.consumed_g != null && initial.item_id) row.dataset.savedConsumed = initial.consumed_g;
+    if (initial.remaining_g != null && initial.item_id) row.dataset.savedRemaining = initial.remaining_g;
     let selected = initial.id || "";
     const existing = foods.get(selected);
-    grams.value = initial.grams ?? (previewUrl ? "" : existing?.serving_g ?? "");
-    if (served) served.value = initial.served_g ?? "";
-    if (remaining) remaining.value = initial.remaining_g ?? "";
-    if (buttonCapture && basis && (initial.method === "serving" || photoWeightLabels.has(initial.method))) {
-      basis.value = initial.method;
-      portionSource.textContent = initial.method === "serving" ? "Estimated from the standard serving." : photoWeightLabels.get(initial.method);
+    const savedWithDiscard = initial.served_g != null && initial.remaining_g != null && initial.consumed_g != null &&
+      Math.abs(initial.served_g - initial.remaining_g - initial.consumed_g) > 1e-6;
+    if (savedWithDiscard && initial.item_id) {
+      row.dataset.savedWithDiscard = "yes";
+      row.dataset.savedServed = initial.served_g;
+    }
+    const derived = initial.method === "weighed difference" || (initial.served_g != null &&
+      initial.remaining_g == null && initial.served_g === initial.consumed_g);
+    grams.value = derived ? "" : initial.grams ?? "";
+    served.value = initial.served_g ?? "";
+    remaining.value = savedWithDiscard ? "" : initial.remaining_g ?? "";
+    const servedBasis = initial.served_basis ?? initial.method;
+    if (buttonCapture && basis && (servedBasis === "serving" || photoWeightLabels.has(servedBasis))) {
+      basis.value = servedBasis;
+      portionSource.textContent = servedBasis === "serving" ? "Estimated from the standard serving." : photoWeightLabels.get(servedBasis);
     }
     if (!existing && initial.name) query.value = initial.name;
 
     let revision = 0;
-    let followServed = Boolean(!buttonCapture && served && !itemId?.value && initial.grams == null);
-    function syncConsumed() {
-      if (!followServed) return;
-      grams.value = estimate?.checked || served.value === "" ? "" :
-        Math.max(0, Math.round((served.valueAsNumber - (remaining.valueAsNumber || 0)) * 1000) / 1000);
-    }
-    row.syncConsumed = syncConsumed;
     row.applyEstimate = ({grams: amount, method, label}) => {
       served.value = amount;
       basis.value = method;
       portionSource.textContent = label;
-      syncConsumed();
     };
     row.clearPhotoEstimate = () => {
       if (!buttonCapture && photoWeightLabels.has(basis?.value)) {
@@ -157,8 +183,7 @@
     async function estimatePortion() {
       const token = ++revision;
       const food = foods.get(selected);
-      if (!served || !food || itemId?.value) return;
-      followServed = !buttonCapture;
+      if (!form.dataset.estimate || !food || itemId?.value) return;
       remaining.value = "";
       if (!food.id.startsWith("legacy:") || list.children.length !== 1) {
         row.applyEstimate(typicalServing(food));
@@ -238,8 +263,6 @@
         basis.value = "";
         portionSource.textContent = "";
       }
-      if (input === grams) followServed = false;
-      else syncConsumed();
       recalculate();
     });
     row.querySelector(".remove-food").addEventListener("click", () => {
@@ -250,10 +273,7 @@
     });
     filter();
     list.append(row);
-    if (existing && followServed) {
-      if (served.value === "") estimatePortion();
-      else syncConsumed();
-    }
+    if (existing && !buttonCapture && !itemId?.value && initial.grams == null && served.value === "") estimatePortion();
     recalculate();
     if (focus) query.focus();
     return row;
@@ -263,10 +283,7 @@
   if (initial.length) initial.forEach(item => addRow(item));
   else addRow();
   $("addFood").onclick = () => addRow({}, true);
-  estimate?.addEventListener("change", () => {
-    for (const row of list.children) row.syncConsumed();
-    recalculate();
-  });
+  estimate?.addEventListener("change", recalculate);
 
   const dialog = $("customDialog");
   const custom = $("customForm");

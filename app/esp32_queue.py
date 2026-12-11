@@ -42,16 +42,16 @@ def journal_path(image_path):
     return pending_dir(image_path.parent) / (image_path.name + ".json")
 
 
-def journal_upload(image_path, configured_resident):
-    """Record the intake configuration before the JPEG becomes visible."""
+def journal_upload(image_path):
+    """Mark the upload for registration before the JPEG becomes visible."""
     journal = journal_path(image_path)
     journal.parent.mkdir(parents=True, exist_ok=True)
     with journal.open("x", encoding="utf-8") as stream:
-        json.dump({"resident_id": None if configured_resident is None else str(configured_resident)}, stream)
+        json.dump({}, stream)
 
 
 def register(db, image_path):
-    """Commit the job before clearing its recovery journal. Safe to replay."""
+    """Commit the job before clearing its journal and return any assignment warning."""
     match = UPLOAD_NAME.fullmatch(image_path.name)
     if match is None:
         raise ValueError("Invalid ESP32 upload filename")
@@ -59,26 +59,45 @@ def register(db, image_path):
     received_at = datetime.strptime(timestamp, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
     journal = journal_path(image_path)
     try:
-        configured = str(json.loads(journal.read_text(encoding="utf-8"))["resident_id"]).strip()
+        intake = json.loads(journal.read_text(encoding="utf-8"))
     except FileNotFoundError:
         # Another process can finish registration and remove the journal first.
-        if db.execute("SELECT 1 FROM esp32_upload_jobs WHERE upload_id = ?", (upload_id,)).fetchone():
-            return
+        existing = db.execute(
+            "SELECT status, error FROM esp32_upload_jobs WHERE upload_id = ?", (upload_id,)
+        ).fetchone()
+        if existing is not None:
+            return existing[1] if existing[0] == "awaiting_assignment" else None
         raise
-    resident_id = configured if re.fullmatch(r"[0-9]{1,19}", configured) else None
+    # A journal from the previous release may name an intended resident. Keep
+    # it waiting if that assignment would differ from the sole current resident.
+    if not isinstance(intake, dict):
+        raise ValueError("Invalid ESP32 recovery journal")
+    recorded_resident = str(intake.get("resident_id")).strip()
+    legacy_id = str(int(recorded_resident)) if re.fullmatch(r"[0-9]{1,19}", recorded_resident) else None
     with db:
-        db.execute(
-            """INSERT INTO esp32_upload_jobs
-                   (upload_id, capture_id, image_path, received_at, resident_id, status)
-               SELECT ?, ?, ?, ?, r.id,
-                      CASE WHEN r.id IS NULL THEN 'awaiting_assignment' ELSE 'queued' END
-                 FROM (SELECT 1) LEFT JOIN residents r ON r.id = ? AND r.id > 0
+        inserted = db.execute(
+            """WITH assignment AS (
+                   SELECT min(id) AS resident_id,
+                          CASE WHEN count(*) = 0 THEN 'No resident existed when the photo was registered.'
+                               WHEN count(*) > 1 THEN 'Multiple residents existed when the photo was registered.'
+                               WHEN ? AND CAST(min(id) AS TEXT) IS NOT ?
+                                   THEN 'The earlier upload has no matching resident assignment.'
+                          END AS warning
+                   FROM residents
+               )
+               INSERT INTO esp32_upload_jobs
+                   (upload_id, capture_id, image_path, received_at, resident_id, status, error)
+               SELECT ?, ?, ?, ?, CASE WHEN warning IS NULL THEN resident_id END,
+                      CASE WHEN warning IS NULL THEN 'queued' ELSE 'awaiting_assignment' END, warning
+                 FROM assignment
                 WHERE 1
-               ON CONFLICT(upload_id) DO NOTHING""",
-            (upload_id, "esp32-" + upload_id, str(image_path.resolve()),
-             received_at.isoformat(timespec="microseconds"), resident_id),
-        )
+               ON CONFLICT(upload_id) DO NOTHING
+               RETURNING error""",
+            ("resident_id" in intake, legacy_id, upload_id, "esp32-" + upload_id,
+             str(image_path.resolve()), received_at.isoformat(timespec="microseconds")),
+        ).fetchone()
     journal.unlink(missing_ok=True)
+    return inserted[0] if inserted else None
 
 
 def recover_registrations(db, meals_root, logger):
@@ -93,8 +112,10 @@ def recover_registrations(db, meals_root, logger):
         image_path = inbox / journal.name.removesuffix(".json")
         try:
             if image_path.is_file():
-                register(db, image_path)
-        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+                warning = register(db, image_path)
+                if warning:
+                    logger.warning("ESP32 JPEG %s is awaiting assignment. %s", image_path.name, warning)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
             logger.exception("Could not recover ESP32 upload registration for %s", image_path.name)
 
 

@@ -535,6 +535,8 @@ class CaptureTests(TestCase):
                             ("served_weight", "100"), ("served_weight", "80"),
                             ("remaining_weight", "40"), ("remaining_weight", "0"),
                             ("grams", ""), ("grams", "50")])
+        self.assertEqual(self.c.post(url, data=values).status_code, 400)
+        values.setlist("remaining_weight", ["40", "30"])
         self.assertEqual(self.c.post(url, data=values).status_code, 200)
         with self.app.app_context():
             db = self.app.db()

@@ -41,12 +41,15 @@ def upload(app, data, **kwargs):
     return app.test_client().post(ENDPOINT, data=data, **kwargs)
 
 
-def test_upload_registers_original_without_creating_meal_records(receiver, jpeg):
+def test_upload_without_residents_preserves_original_and_warns(receiver, jpeg, caplog):
     app, inbox = receiver
     response = upload(app, jpeg, environ_overrides={"REMOTE_ADDR": "192.168.1.42"})
     assert response.status_code == 201
     result = response.get_json()
-    assert set(result) == {"filename", "received_at", "bytes"}
+    reason = "No resident existed when the photo was registered."
+    assert set(result) == {"filename", "received_at", "bytes", "warning"}
+    assert reason in result["warning"]
+    assert reason in caplog.text
     saved, = inbox.iterdir()
     assert saved.name == result["filename"]
     assert saved.suffix == ".jpg"
@@ -64,9 +67,16 @@ def test_upload_registers_original_without_creating_meal_records(receiver, jpeg)
         assert Path(job["image_path"]) == saved
         assert datetime.fromisoformat(job["received_at"]) == timestamp
         assert job["resident_id"] is None and job["status"] == "awaiting_assignment"
+        assert job["error"] == reason
         assert app.claim_esp32_upload() is None
         for table in ("meals", "captures", "analyses"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM residents").fetchone()[0] == 0
+    # The existing home route creates a default profile. The waiting photo's
+    # warning stays visible and the worker still leaves it unassigned.
+    assert reason in app.test_client().get("/", follow_redirects=True).text
+    with app.app_context():
+        assert app.claim_esp32_upload() is None
 
 
 def test_repeated_uploads_get_unique_files(receiver, jpeg):
@@ -83,30 +93,54 @@ def test_repeated_uploads_get_unique_files(receiver, jpeg):
         assert {Path(row["image_path"]).name for row in rows} == names
 
 
-def add_residents(app):
+def add_residents(app, ids=(2,)):
     with app.app_context():
         with app.db() as db:
-            db.executemany("INSERT INTO residents (id, name) VALUES (?, ?)", [(1, "First"), (2, "Assigned")])
+            db.executemany("INSERT INTO residents (id, name) VALUES (?, ?)",
+                           [(rid, f"Resident {rid}") for rid in ids])
 
 
-@pytest.mark.parametrize("configured, expected", [("2", 2), (None, None), ("999", None), ("2.0", None)])
-def test_host_resident_assignment(receiver, jpeg, monkeypatch, configured, expected):
+def test_single_resident_assignment_after_startup_without_environment_setting(receiver, jpeg, monkeypatch):
+    initial, _inbox = receiver
+    add_residents(initial, (42,))
+    stub_button_recognition(monkeypatch)
+    for expected in (["done"], ["done", "done"]):
+        app = create_app(db_path=initial.config["DB"], meals_root=initial.config["MEALS"], start_esp32_worker=True)
+        try:
+            accepted = upload(app, jpeg)
+            assert accepted.status_code == 201
+            assert set(accepted.json) == {"filename", "received_at", "bytes"}
+            *_, job = wait_for_jobs(app, expected)
+            assert job["resident_id"] == 42
+            assert Path(job["image_path"]).name == accepted.json["filename"]
+            dashboard = app.test_client().get("/r/42/data").text
+            assert "awaiting resident assignment" not in dashboard
+            assert dashboard.count("Consumption unconfirmed") == len(expected)
+            with app.app_context():
+                assert app.db().execute("SELECT count(*) FROM captures").fetchone()[0] == len(expected)
+                assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == 0
+        finally:
+            app.stop_esp32_worker()
+
+
+def test_multiple_residents_preserve_upload_and_warn_even_with_legacy_setting(receiver, jpeg, monkeypatch):
     initial, inbox = receiver
-    add_residents(initial)
-    if configured is not None:
-        monkeypatch.setenv("ESP32_RESIDENT_ID", configured)
+    add_residents(initial, (1, 2))
+    monkeypatch.setenv("ESP32_RESIDENT_ID", "2")
     app = create_app(db_path=initial.config["DB"], meals_root=initial.config["MEALS"])
     accepted = upload(app, jpeg)
     assert accepted.status_code == 201
+    reason = "Multiple residents existed when the photo was registered."
+    assert reason in accepted.json["warning"]
+    assert (inbox / accepted.json["filename"]).read_bytes() == jpeg
+    assert reason in app.test_client().get("/r/2/data").text
     with app.app_context():
         db = app.db()
         job = db.execute("SELECT * FROM esp32_upload_jobs").fetchone()
-        assert job["resident_id"] == expected
-        assert job["status"] == ("awaiting_assignment" if expected is None else "queued")
-        if expected is None:
-            assert app.claim_esp32_upload() is None
-            assert not esp32_queue.assign(db, job["upload_id"], 999)
-            assert esp32_queue.assign(db, job["upload_id"], 2)
+        assert job["resident_id"] is None and job["status"] == "awaiting_assignment"
+        assert app.claim_esp32_upload() is None
+        assert not esp32_queue.assign(db, job["upload_id"], 999)
+        assert esp32_queue.assign(db, job["upload_id"], 2)
         claimed = app.claim_esp32_upload()
         assert claimed["resident_id"] == 2
         assert Path(claimed["image_path"]).read_bytes() == jpeg
@@ -115,7 +149,6 @@ def test_host_resident_assignment(receiver, jpeg, monkeypatch, configured, expec
 def test_only_one_concurrent_claim_for_an_upload(receiver, jpeg):
     app, _inbox = receiver
     add_residents(app)
-    app.config["ESP32_RESIDENT_ID"] = "2"
     assert upload(app, jpeg).status_code == 201
     barrier = Barrier(2, timeout=5)
 
@@ -134,7 +167,6 @@ def test_only_one_concurrent_claim_for_an_upload(receiver, jpeg):
 def test_deleting_a_resident_revokes_queue_assignment_even_if_id_is_reused(receiver, jpeg):
     app, _inbox = receiver
     add_residents(app)
-    app.config["ESP32_RESIDENT_ID"] = "2"
     assert upload(app, jpeg).status_code == 201
     with app.app_context():
         job = app.claim_esp32_upload(now=100)
@@ -153,7 +185,6 @@ def test_deleting_a_resident_revokes_queue_assignment_even_if_id_is_reused(recei
 def test_expired_claim_recovers_after_restart_and_preserves_failed_image(receiver, jpeg):
     app, inbox = receiver
     add_residents(app)
-    app.config["ESP32_RESIDENT_ID"] = "2"
     accept = upload(app, jpeg)
     with app.app_context():
         original = app.claim_esp32_upload(now=100, lease_seconds=10)
@@ -176,10 +207,9 @@ def test_expired_claim_recovers_after_restart_and_preserves_failed_image(receive
     assert (inbox / accept.json["filename"]).read_bytes() == jpeg
 
 
-def test_database_write_failure_recovers_published_jpeg_and_original_assignment(receiver, jpeg):
+def test_database_write_failure_recovers_published_jpeg_and_assigns_sole_resident(receiver, jpeg):
     app, inbox = receiver
     add_residents(app)
-    app.config["ESP32_RESIDENT_ID"] = "2"
     # The real SQLite writer lock must not prevent the hardware's JPEG from being accepted.
     connection = sqlite3.connect(app.config["DB"])
     try:
@@ -195,13 +225,12 @@ def test_database_write_failure_recovers_published_jpeg_and_original_assignment(
         connection.close()
 
     restarted = create_app(db_path=app.config["DB"], meals_root=app.config["MEALS"])
-    restarted.config["ESP32_RESIDENT_ID"] = "1"
     with restarted.app_context():
         db = restarted.db()
         job = db.execute("SELECT * FROM esp32_upload_jobs").fetchone()
         assert job["resident_id"] == 2 and job["status"] == "queued"
         # A crash after committing the row but before clearing its journal is also replayable.
-        esp32_queue.journal_upload(saved, "1")
+        esp32_queue.journal_upload(saved)
         claimed = restarted.claim_esp32_upload(now=100)
         assert claimed["upload_id"] == job["upload_id"] and claimed["resident_id"] == 2
         assert restarted.claim_esp32_upload(now=101) is None
@@ -210,9 +239,27 @@ def test_database_write_failure_recovers_published_jpeg_and_original_assignment(
     assert saved.read_bytes() == jpeg
 
 
-def test_queue_migration_preserves_existing_residents_and_meals(receiver, jpeg):
+def test_recovery_keeps_legacy_upload_waiting_if_its_resident_differs(receiver, jpeg):
     app, inbox = receiver
     add_residents(app)
+    inbox.mkdir(parents=True)
+    saved = inbox / "esp32-20261210T143116.220305Z-6a4534186c024229a9d113259048bb13.jpg"
+    esp32_queue.journal_upload(saved)
+    esp32_queue.journal_path(saved).write_text('{"resident_id": "1"}', encoding="utf-8")
+    saved.write_bytes(jpeg)
+    with app.app_context():
+        assert app.claim_esp32_upload() is None
+        db = app.db()
+        job = db.execute("SELECT resident_id, status, error FROM esp32_upload_jobs").fetchone()
+        assert job["resident_id"] is None and job["status"] == "awaiting_assignment"
+        assert "no matching resident assignment" in job["error"]
+    assert saved.read_bytes() == jpeg
+    assert not esp32_queue.journal_path(saved).exists()
+
+
+def test_queue_migration_preserves_existing_residents_and_meals(receiver, jpeg):
+    app, inbox = receiver
+    add_residents(app, (1, 2))
     inbox.mkdir(parents=True)
     existing = inbox / "esp32-20261210T143116.220305Z-6a4534186c024229a9d113259048bb13.jpg"
     existing.write_bytes(jpeg)
@@ -364,7 +411,6 @@ def wait_for_jobs(app, statuses, timeout=10):
 def button_receiver(receiver):
     app, inbox = receiver
     add_residents(app)
-    app.config["ESP32_RESIDENT_ID"] = "2"
     return app, inbox
 
 
@@ -383,7 +429,7 @@ def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
         client = app.test_client()
         dashboard = client.get("/r/2/data")
         assert dashboard.headers["X-Pending-Review-Count"] == "0"
-        assert client.get("/r/1/data").headers["X-Pending-Review-Count"] == "0"
+        assert client.get("/r/1/data").status_code == 404
         assert "Estimated served nutrition" in dashboard.text
         assert "Consumption unconfirmed" in dashboard.text
         assert f"{expected_kcal} kcal served (estimated)" in dashboard.text
@@ -400,20 +446,22 @@ def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
         assert (inbox / accepted.json["filename"]).read_bytes() == jpeg
         page = client.get(path)
         assert "data-button-capture" in page.text
-        assert client.post(path + "/manual", data={"food_id": "legacy:apple", "served_weight": "90"}).status_code == 400
-        inferred = client.post(path + "/manual", data={
-            "food_id": "legacy:apple", "served_weight": str(expected_grams), "remaining_weight": "40",
-            "portion_basis": basis,
-        })
-        assert inferred.status_code == 400
-        assert "replace the served estimate" in inferred.json["error"]
+        assert "Save served estimate" in page.text and "Confirm and save meal nutrition" in page.text
+        confirm = {"food_id": "legacy:apple", "served_weight": str(expected_grams), "portion_basis": basis}
+        draft = {**confirm, "save_draft": "yes"}
+        assert client.post(path + "/manual", data=draft).status_code == 200
         with app.app_context():
             assert app.db().execute("SELECT count(*) FROM meals").fetchone()[0] == 0
-        assert client.post(path + "/manual", data={
-            "food_id": "legacy:apple", "served_weight": str(expected_grams), "grams": "50", "portion_basis": basis,
-        }).status_code == 200
+        assert "Consumption unconfirmed" in client.get("/r/2/data").text
+        assert client.post(path + "/manual", data=confirm).status_code == 200
+        with app.app_context():
+            db = app.db()
+            assert tuple(db.execute("SELECT served_g, left_g FROM meals").fetchone()) == (expected_grams, 0)
+            assert db.execute("SELECT grams FROM meal_items").fetchone()[0] == expected_grams
         detail = client.get(path).text
         assert ("standard serving estimate" if basis == "serving" else "photo portion estimate") in detail
+        # A stale estimate-only submit cannot change the confirmed intake.
+        assert client.post(path + "/manual", data={**draft, "served_weight": "300"}).status_code == 400
         assert client.post(path + "/manual", data={
             "food_id": "legacy:apple", "served_weight": "90", "remaining_weight": "40",
         }).status_code == 200
@@ -609,7 +657,7 @@ def test_worker_recovers_an_interrupted_job_on_startup_and_skips_unassigned_uplo
         json.dumps(meta), encoding="utf-8",
     )
     assert app.test_client().get("/api/captures").json == []
-    app.config["ESP32_RESIDENT_ID"] = "999"
+    add_residents(app, (1,))
     assert upload(app, jpeg).status_code == 201
     restarted = create_app(db_path=app.config["DB"], meals_root=app.config["MEALS"], start_esp32_worker=True)
     try:
