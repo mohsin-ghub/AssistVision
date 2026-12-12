@@ -26,9 +26,17 @@
         <option value="burst">AssistVision glasses (burst capture)</option>
       </select></label>
       <div id="esp32Settings">
-        <label>ESP32-CAM IP address
-          <input id="esp32Ip" value="192.168.1.5" spellcheck="false" autocomplete="off">
-        </label>
+        <label>ESP32-CAM address <select id="esp32AddressMode">
+          <option value="automatic">Automatic discovery</option>
+          <option value="manual">Manual IP address</option>
+        </select></label>
+        <p class="muted small" id="esp32DiscoveryStatus" role="status"></p>
+        <div id="esp32ManualAddress" class="hidden">
+          <label>ESP32-CAM IP address
+            <input id="esp32Ip" placeholder="192.168.4.1" spellcheck="false" autocomplete="off">
+          </label>
+          <p class="muted small">For camera AP mode, enter 192.168.4.1.</p>
+        </div>
         <button class="btn ghost" id="esp32Connect" type="button">Connect</button>
         <button class="btn ghost" id="esp32Disconnect" type="button" disabled>Disconnect</button>
       </div>
@@ -66,17 +74,20 @@
   const img = $("glassesFeed"), video = $("webcamFeed"), msg = $("feedMsg");
   const webcamSelect = $("webcamSelect"), glassesSelect = $("glassesSelect");
   const esp32Feed = $("esp32Feed"), esp32Ip = $("esp32Ip");
+  const esp32AddressMode = $("esp32AddressMode"), esp32DiscoveryStatus = $("esp32DiscoveryStatus");
   const resumed = {{ resumed|tojson }};
   const residentId = {{ resident_id|tojson }};
   const legacyPortion = {{ legacy_portion|tojson }};
   const analysisEnabled = {{ analysis_enabled|tojson }};
   let src = "glasses", stream = null, glassesTimer, busy = false;
   let webcamRequest = 0, webcamReady = false, esp32Connection = null, esp32Ready = false, previewUrl = "";
+  let esp32Lookup = null;
   let activeMealId = resumed.meal_id || "", activeLabel = resumed.label || "";
   let latestId = "";
   let captureSequence = 0;
   const usingEsp32 = () => src === "glasses" && glassesSelect.value === "esp32-cam";
   const usingBurstGlasses = () => src === "glasses" && glassesSelect.value === "burst";
+  const usingAutomaticEsp32 = () => esp32AddressMode.value === "automatic";
 
   const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
   const pad = n => String(n).padStart(2, "0");
@@ -315,6 +326,7 @@
     webcamSelect.disabled = busy;
     glassesSelect.disabled = busy;
     esp32Ip.disabled = busy || !!esp32Connection;
+    esp32AddressMode.disabled = busy || !!esp32Connection;
     $("esp32Connect").disabled = busy || !!esp32Connection;
     $("esp32Disconnect").disabled = busy || !esp32Connection;
     $("captureGlasses").disabled = busy || (usingEsp32() && !esp32Ready);
@@ -322,7 +334,9 @@
     $("leftovers").disabled = busy || (usingEsp32() && !esp32Ready) || (src === "webcam" && !webcamReady);
   }
   function stopEsp32() {
-    esp32Connection?.abort();
+    esp32Lookup?.abort();
+    esp32Lookup = null;
+    esp32Connection?.controller.abort();
     esp32Connection = null;
     esp32Ready = false;
     esp32Feed.removeAttribute("src");
@@ -330,12 +344,48 @@
     previewUrl = "";
     updateCameraButtons();
   }
-  const postEsp32 = (url, data, signal) => fetch(url, {method: "POST", signal,
-    headers: {"Content-Type": "application/json"}, body: JSON.stringify({...data, ip: esp32Ip.value.trim()})});
+  const postEsp32 = (url, ip, data, signal) => fetch(url, {method: "POST", signal,
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify({...data, ip})});
+
+  async function detectedEsp32(signal) {
+    const response = await fetch("{{ url_for('esp32_discovery_status') }}", {cache: "no-store", signal});
+    if (!response.ok) throw new Error("ESP32-CAM discovery status is unavailable.");
+    const status = await response.json();
+    return status.fresh ? status.ip : null;
+  }
+
+  function showDetectedEsp32(ip) {
+    esp32DiscoveryStatus.textContent = ip
+      ? `Recently discovered ESP32-CAM at ${ip}.`
+      : "No recently discovered ESP32-CAM. Wait for discovery or enter a manual IP address.";
+  }
+
+  async function refreshEsp32Discovery() {
+    if (!usingEsp32() || !usingAutomaticEsp32() || esp32Connection || document.hidden || esp32Lookup) return;
+    const lookup = esp32Lookup = new AbortController();
+    try {
+      const ip = await detectedEsp32(lookup.signal);
+      if (esp32Lookup === lookup) showDetectedEsp32(ip);
+    } catch (_) {
+      if (esp32Lookup === lookup) esp32DiscoveryStatus.textContent = "ESP32-CAM discovery status is unavailable.";
+    } finally {
+      if (esp32Lookup === lookup) esp32Lookup = null;
+    }
+  }
+
+  function updateEsp32AddressMode() {
+    const automatic = usingAutomaticEsp32();
+    $("esp32ManualAddress").classList.toggle("hidden", automatic);
+    esp32DiscoveryStatus.classList.toggle("hidden", !automatic);
+    esp32DiscoveryStatus.textContent = automatic ? "Checking for ESP32-CAM…" : "";
+    refreshEsp32Discovery();
+  }
 
   async function connectEsp32() {
     stopEsp32();
-    const connection = esp32Connection = new AbortController();
+    const automatic = usingAutomaticEsp32();
+    const controller = new AbortController();
+    const connection = esp32Connection = {controller, ip: null};
     updateCameraButtons();
     say("Connecting to ESP32-CAM…");
     let watchdog;
@@ -345,11 +395,18 @@
         if (esp32Connection !== connection) return;
         stopEsp32();
         say("ESP32-CAM preview timed out. Check its IP, power and Wi-Fi, then reconnect.", true);
+        refreshEsp32Discovery();
       }, 8000);
     }
     resetTimeout();
     try {
-      const response = await postEsp32("{{ url_for('esp32_stream') }}", {}, connection.signal);
+      connection.ip = automatic ? await detectedEsp32(controller.signal) : esp32Ip.value.trim();
+      if (esp32Connection !== connection) return;
+      if (automatic) showDetectedEsp32(connection.ip);
+      if (!connection.ip) throw new Error(automatic
+        ? "No recently discovered ESP32-CAM. Wait for discovery or use a manual IP address."
+        : "Enter the ESP32-CAM IP address.");
+      const response = await postEsp32("{{ url_for('esp32_stream') }}", connection.ip, {automatic}, controller.signal);
       if (!response.ok) throw new Error((await response.json().catch(() => null))?.error ||
         `ESP32-CAM preview failed (HTTP ${response.status}).`);
       const reader = response.body.getReader();
@@ -389,9 +446,12 @@
           resetTimeout();
           if (!esp32Ready) {
             esp32Ready = true;
-            try { sessionStorage.setItem("captureEsp32Ip", esp32Ip.value.trim()); } catch (_) {}
+            if (!automatic) {
+              try { sessionStorage.setItem("captureEsp32Ip", connection.ip); } catch (_) {}
+            }
+            esp32DiscoveryStatus.textContent = "";
             updateCameraButtons();
-            say("");
+            say(`Live preview from ${connection.ip}.`);
           }
         }
       }
@@ -399,6 +459,7 @@
       if (esp32Connection !== connection) return;
       stopEsp32();
       say(error.message, true);
+      refreshEsp32Discovery();
     } finally {
       clearTimeout(watchdog);
     }
@@ -408,12 +469,22 @@
   window.addEventListener("pageshow", event => {
     if (!event.persisted) return;
     if (src === "webcam") startWebcam(webcamSelect.value);
-    else if (usingEsp32()) say("Connect to preview the ESP32-CAM.");
+    else if (usingEsp32()) {
+      say("Connect to preview the ESP32-CAM.");
+      updateEsp32AddressMode();
+    }
   });
+  setInterval(refreshEsp32Discovery, 5000);
+  esp32AddressMode.onchange = () => {
+    stopEsp32();
+    say("Connect to preview the ESP32-CAM.");
+    updateEsp32AddressMode();
+  };
   $("esp32Connect").onclick = connectEsp32;
   $("esp32Disconnect").onclick = () => {
     stopEsp32();
     say("ESP32-CAM disconnected.");
+    refreshEsp32Discovery();
   };
   function selectCamera() {
     stopEsp32();
@@ -433,6 +504,7 @@
     stopWebcam();
     if (esp32) {
       say("Connect to preview the ESP32-CAM.");
+      updateEsp32AddressMode();
     } else if (burst) {
       say("Connecting…");
       glassesStatus();
@@ -521,7 +593,7 @@
         response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
       } else if (usingEsp32()) {
         output.textContent = "Taking an ESP32-CAM photo…";
-        response = await postEsp32("{{ url_for('esp32_still') }}", target);
+        response = await postEsp32("{{ url_for('esp32_still') }}", esp32Connection.ip, target);
       } else if (usingBurstGlasses()) {
         output.textContent = phase === "served" ? "Capturing served food… turn slowly across the plate." :
           "Capturing leftovers… turn slowly across the plate.";

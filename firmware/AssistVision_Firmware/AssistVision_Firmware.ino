@@ -11,6 +11,7 @@
 #include "board_config.h"
 #include "secrets.h"
 #include "server_discovery.h"
+#include "wifi_credentials.h"
 
 #if __has_include("upload_config.h")
 #include "upload_config.h"
@@ -32,7 +33,7 @@ static bool buttonPressed;
 static unsigned long lastButtonChangeMs;
 static TaskHandle_t buttonCaptureTask = nullptr;
 
-// Set false to join the Station network configured in secrets.h instead.
+// Set false to join the saved Station network or use the initial fallback.
 constexpr bool USE_ACCESS_POINT = false;
 constexpr char AP_SSID[] = "AssistVision_CAM";
 const IPAddress AP_IP(192, 168, 4, 1);
@@ -64,22 +65,56 @@ static bool startAccessPoint() {
   return true;
 }
 
-static void startStation() {
-  WiFi.mode(WIFI_STA);
+static bool startStation() {
+  using wifi_credentials::LoadResult;
+  wifi_credentials::Credentials saved = {};
+  const LoadResult stored = wifi_credentials::load(saved);
+  const bool usingSaved = stored == LoadResult::Loaded;
+  if (usingSaved) {
+    Serial.println("Wi-Fi Station: using saved credentials.");
+  } else {
+    if (stored == LoadResult::Invalid) {
+      Serial.println("Wi-Fi storage: saved record is invalid.");
+    } else if (stored == LoadResult::Missing) {
+      Serial.println("Wi-Fi storage: no saved record.");
+    } else {
+      Serial.println("Wi-Fi storage: unavailable or uninitialized.");
+    }
+    if (!wifi_credentials::validate(ssid, password)) {
+      Serial.println("Wi-Fi Station failed: initial fallback configuration is invalid.");
+      return false;
+    }
+    Serial.println("Wi-Fi Station: using initial fallback credentials.");
+  }
+
+  // Only the explicit post-connection save may persist Station credentials.
+  WiFi.persistent(false);
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.println("Wi-Fi Station failed: could not enable Station mode.");
+    return false;
+  }
   WiFi.onEvent([](arduino_event_id_t event) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED || event == ARDUINO_EVENT_WIFI_STA_LOST_IP ||
         event == ARDUINO_EVENT_WIFI_STA_GOT_IP) discoveryNetworkChanged();
   });
-  WiFi.begin(ssid, password);
+  WiFi.begin(usingSaved ? saved.ssid : ssid, usingSaved ? saved.password : password);
   WiFi.setSleep(false);
 
-  Serial.print("WiFi connecting");
+  unsigned long lastReport = millis();
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
-    Serial.print(".");
+    if (millis() - lastReport >= 15000) {
+      Serial.println("Wi-Fi Station: still waiting for a connection. Storage untouched.");
+      lastReport = millis();
+    }
   }
-  Serial.println();
-  Serial.println("WiFi connected");
+  Serial.println("Wi-Fi Station connected.");
+  if (!usingSaved) {
+    Serial.println(wifi_credentials::save(ssid, password)
+      ? "Wi-Fi storage: initial credentials saved."
+      : "Wi-Fi storage: initial credentials could not be saved.");
+  }
+  return true;
 }
 
 static UploadResult uploadButtonJpeg(const uint8_t *data, size_t size) {
@@ -280,12 +315,17 @@ void setup() {
       Serial.println("Camera web server not started.");
       return;
     }
-  } else {
-    startStation();
+  } else if (!startStation()) {
+    Serial.println("Camera web server not started.");
+    return;
   }
 
   const IPAddress ip = USE_ACCESS_POINT ? WiFi.softAPIP() : WiFi.localIP();
   Serial.printf("Wi-Fi mode: %s\n", USE_ACCESS_POINT ? "Access Point (AP)" : "Station (STA)");
+  if (!USE_ACCESS_POINT) {
+    Serial.print("Wi-Fi SSID: ");
+    Serial.println(WiFi.SSID());
+  }
   Serial.print("IP address: ");
   Serial.println(ip);
 
