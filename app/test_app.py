@@ -1265,6 +1265,37 @@ def test_manual_meal_with_photo_calculates_and_edits_each_food_independently():
             assert [row[0] for row in db.execute("SELECT grams FROM meal_items ORDER BY id")] == [60, 30, 0]
 
 
+def test_dashboard_edits_standalone_meal_in_place():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        app = create_app(root / "care.db", today=TODAY, meals_root=root / "photos")
+        c = app.test_client()
+        assert c.get("/").status_code == 302
+        form = {"food_id": "legacy:apple", "served_weight": "100", "remaining_weight": "40",
+                "served_at": f"{TODAY}T12:00", "label": "Lunch"}
+        assert c.post("/r/1/meals/new", data=form).status_code == 200
+        with app.app_context():
+            db = app.db()
+            meal_id = db.execute("SELECT id FROM meals").fetchone()[0]
+            original = tuple(db.execute("SELECT * FROM meal_items").fetchone())
+        url = f"/r/1/meals/{meal_id}/edit"
+        assert f'href="{url}">Edit entry' in c.get("/r/1").text
+        editor = c.get(url).text
+        assert "Edit meal foods" in editor and 'value="Lunch"' in editor
+        assert c.post(url, data={"food_id": "legacy:apple", "meal_item_id": original[0],
+                                 "served_at": form["served_at"], "label": "Renamed lunch"}).status_code == 200
+        with app.app_context():
+            db = app.db()
+            assert tuple(db.execute("SELECT * FROM meal_items").fetchone()) == original
+            assert tuple(db.execute("SELECT label, served_g, left_g FROM meals").fetchone()) == ("Renamed lunch", 100, 40)
+        assert c.post(url, data={**form, "grams": "25", "served_weight": "", "remaining_weight": "",
+                                 "meal_item_id": original[0]}).status_code == 200
+        with app.app_context():
+            db = app.db()
+            assert [tuple(row) for row in db.execute("SELECT id, served_g, left_g FROM meals")] == [(meal_id, 25, 0)]
+            assert tuple(db.execute("SELECT grams,kcal FROM meal_items").fetchone()) == (25, 13)
+
+
 def test_manual_correction_updates_confident_capture_and_survives_reanalysis():
     from unittest.mock import patch
     import cv2

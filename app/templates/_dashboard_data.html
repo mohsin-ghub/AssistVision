@@ -23,55 +23,28 @@
   <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">food logged</div></div>
   {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten</div></div>{% endif %}
 </div>
-{% if day_data.served_estimates %}
-<h2>Estimated served nutrition</h2>
-{% for capture in day_data.served_estimates %}
-<section class="panel">
-  <div class="row head">
-    <div class="row entry-head">
-      {% if capture.served.thumb %}<img class="capture-thumb" src="{{ capture.served.thumb }}" alt="Served meal">{% endif %}
-      <div>
-        <div class="entry-time">{{ capture.served.created|hm }}</div>
-        <div class="entry-title">{{ capture.label or capture.analysis['items']|map(attribute='name')|join(', ') }}</div>
-      </div>
-    </div>
-    <a class="btn ghost" href="{{ url_for('capture_detail', meal_id=capture.meal_id, edit=1, _anchor='food-editor') }}">Review entry</a>
-  </div>
-  <ul>
-  {% for item in capture.analysis['items'] %}
-    <li>{{ item.name }} · {{ '%g'|format(item.grams) }} g
-      <span class="muted">{{ 'standard serving estimate' if item.quantity == 'serving'
-                             else 'entered served weight' if item.quantity == 'manual' else 'photo portion estimate' }}</span></li>
-  {% endfor %}
-  </ul>
-  <div class="chips">
-    {% if capture.analysis.kcal is not none %}<span class="chip">{{ capture.analysis.kcal|round|int }} kcal served (estimated)</span>{% endif %}
-    {% for key, label in [('protein_g', 'Protein'), ('carbs_g', 'Carbs'), ('fat_g', 'Fat')] %}
-      {% if capture.analysis[key] is not none %}<span class="chip">{{ label }} {{ '%g'|format(capture.analysis[key]|round(1)) }} g</span>{% endif %}
-    {% endfor %}
-  </div>
-  <p class="muted small">Consumption unconfirmed</p>
-</section>
-{% endfor %}
-{% endif %}
-{% if day_data.meals %}
-<h2>Entries · {{ day_data.day|dlong }}</h2>
-  {% for m in day_data.meals %}
-  <section class="panel">
+<h2>{% if day_data.is_today %}Today's Meals{% else %}Meals{% endif %}</h2>
+  {% for m in day_data.entries %}
+  <section class="panel" id="{{ 'capture-' ~ m.capture_id if m.capture_id else 'meal-' ~ m.id }}">
     <div class="row head">
       <div class="row entry-head">
         {% if m.capture_thumb %}<img class="capture-thumb" src="{{ m.capture_thumb }}" alt="Served meal">{% endif %}
         <div><div class="entry-time">{{ m.served_at|hm }}</div>
-          <div class="entry-title">{{ m.label or 'Meal' }}</div>
+          <div class="entry-title">{{ m.label or m['items']|map(attribute='name')|join(', ') or 'Meal' }}</div>
+          <div class="muted small">Consumption {{ 'confirmed' if m.confirmed else 'unconfirmed' }}</div>
           <div class="chips">
-            {% if m.kcal is not none %}<span class="chip">{{ m.kcal|round|int }} kcal</span>{% endif %}
-            {% if m.protein_g is not none %}<span class="chip">Protein {{ m.protein_g }} g</span>{% endif %}
-            {% if m.carbs_g is not none %}<span class="chip">Carbs {{ m.carbs_g }} g</span>{% endif %}
-            {% if m.fat_g is not none %}<span class="chip">Fat {{ m.fat_g }} g</span>{% endif %}
+            {% if m.kcal is not none %}<span class="chip">{{ m.kcal|round|int }} kcal{{ '' if m.confirmed else ' served (estimated)' }}</span>{% endif %}
+            {% for key, label in [('protein_g', 'Protein'), ('carbs_g', 'Carbs'), ('fat_g', 'Fat')] %}
+              {% if m[key] is not none %}<span class="chip">{{ label }} {{ '%g'|format(m[key]|round(1)) }} g</span>{% endif %}
+            {% endfor %}
           </div>
         </div>
       </div>
-      {% if m.capture_id %}<a class="btn ghost" href="{{ url_for('capture_detail', meal_id=m.capture_id) }}">Open entry</a>{% endif %}
+      {% if m.capture_id %}
+      <a class="btn ghost" href="{{ url_for('capture_detail', meal_id=m.capture_id, edit=1, _anchor='food-editor') }}">{{ 'Edit entry' if m.confirmed else 'Review entry' }}</a>
+      {% else %}
+      <a class="btn ghost" href="{{ url_for('manual_meal', rid=r.id, entry_id=m.id) }}">Edit entry</a>
+      {% endif %}
     </div>
     <div class="scroll">
       <table class="list">
@@ -87,7 +60,9 @@
             <td class="num">{{ item.carbs_g if item.carbs_g is not none else '–' }}</td>
             <td class="num">{{ item.fat_g if item.fat_g is not none else '–' }}</td>
             <td class="num">{{ item.eaten_pct|pct }}</td>
-            <td>{% if item.quantity in ('manual', 'weighed difference', 'image estimate', 'reference portion') %}<span class="tag">{{ item.quantity }}</span>
+            <td>{% if not m.confirmed %}<span class="tag">{{ 'standard serving estimate' if item.quantity == 'serving'
+                                else 'entered served weight' if item.quantity == 'manual' else 'photo portion estimate' }}</span>
+                {% elif item.quantity in ('manual', 'weighed difference', 'image estimate', 'reference portion') %}<span class="tag">{{ item.quantity }}</span>
                 {% elif item.quantity == 'scale' %}<span class="tag">measured (scale)</span>
                 {% elif item.quantity == 'mat' %}<span class="tag">estimated (mat)</span>
                 {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
@@ -110,8 +85,9 @@
       </table>
     </div>
   </section>
+  {% else %}
+  <p class="muted">No meals for this date.</p>
   {% endfor %}
-{% endif %}
 
 <div class="grid2">
   <section><h3>Alerts</h3>

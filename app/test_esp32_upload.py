@@ -338,10 +338,10 @@ def test_setup_persists_one_shared_upload_token(tmp_path, monkeypatch, capsys, j
     script = firmware / "configure_esp32_upload.py"
     source = Path(__file__).resolve().parents[1] / "firmware" / script.name
     script.write_bytes(source.read_bytes())
-    monkeypatch.setattr("sys.argv", [str(script), "192.168.1.42", "--port", "5001"])
+    monkeypatch.setattr("sys.argv", [str(script)])
     run_path(str(script), run_name="__main__")
     settings = config.read_text()
-    assert '"http://192.168.1.42:5001/capture/esp32/upload"' in settings
+    assert "ESP32_UPLOAD_URL" not in settings
     token = next(line.split('"')[1] for line in settings.splitlines() if line.startswith("#define ESP32_UPLOAD_TOKEN "))
     assert len(bytes.fromhex(token)) == 32
     run_path(str(script), run_name="__main__")
@@ -430,7 +430,7 @@ def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
         dashboard = client.get("/r/2/data")
         assert dashboard.headers["X-Pending-Review-Count"] == "0"
         assert client.get("/r/1/data").status_code == 404
-        assert "Estimated served nutrition" in dashboard.text
+        assert "Today's Meals" in dashboard.text
         assert "Consumption unconfirmed" in dashboard.text
         assert f"{expected_kcal} kcal served (estimated)" in dashboard.text
         assert ("standard serving estimate" if basis == "serving" else "photo portion estimate") in dashboard.text
@@ -472,9 +472,86 @@ def test_confident_button_food_waits_for_consumption_even_with_portion_estimate(
             item = app.db().execute("SELECT grams, kcal FROM meal_items").fetchone()
             assert tuple(item) == (50.0, 26.0)
         assert client.get("/r/2/data").headers["X-Pending-Review-Count"] == "0"
-        assert "Consumption unconfirmed" not in client.get("/r/2/data").text
+        confirmed = client.get("/r/2/data").text
+        assert "Consumption unconfirmed" not in confirmed
+        assert confirmed.count(f'id="capture-{job["capture_id"]}"') == 1
+        assert "Consumption confirmed" in confirmed and "Edit entry" in confirmed
     finally:
         app.stop_esp32_worker()
+
+
+def test_dashboard_unifies_and_refreshes_meals_without_counting_served_estimates(receiver, jpeg, monkeypatch):
+    from datetime import date
+    import re
+
+    app, _ = button_receiver(receiver)
+    day = date(2026, 12, 11)
+    app.config["TODAY"] = day
+    client = app.test_client()
+    stub_button_recognition(monkeypatch)
+    app.start_esp32_worker()
+    try:
+        assert upload(app, jpeg).status_code == 201
+        estimate, = wait_for_jobs(app, ["done"])
+        stub_button_recognition(monkeypatch, score=0.02)
+        assert upload(app, jpeg).status_code == 201
+        assert upload(app, jpeg).status_code == 201
+        _, review, waiting = wait_for_jobs(app, ["done", "done", "done"])
+    finally:
+        app.stop_esp32_worker()
+
+    estimated_id, review_id, waiting_id = (job["capture_id"] for job in (estimate, review, waiting))
+    with app.app_context():
+        db = app.db()
+        with db:
+            db.executemany("UPDATE captures SET created=? WHERE meal_id=?", [
+                (f"{day}T20:00:00", estimated_id), (f"{day}T22:00:00", review_id), (f"{day}T23:00:00", waiting_id),
+            ])
+        app.record_meal(2, f"{day}T17:00", "Earlier recorded meal", 100, 50, "scale", [
+            dict(name="Apple", grams=100, kcal=52, protein_g=0.3, carbs_g=14, fat_g=0.2, quantity="scale", eaten_pct=50),
+        ])
+    for timestamp, label in ((f"{day}T21:00", "Manual meal today"), ("2026-12-10T18:00", "Manual meal yesterday")):
+        assert client.post("/r/2/meals/new", data={"food_id": "legacy:apple", "grams": "50",
+                                                  "served_at": timestamp, "label": label}).status_code == 200
+
+    dashboard = f"/r/2?day={day}"
+    data = f"/r/2/data?day={day}"
+    before = client.get(dashboard).text
+    assert before.count("<h2>Today's Meals</h2>") == 1
+    assert before.index("Manual meal today") < before.index(f'id="capture-{estimated_id}"') < before.index("Earlier recorded meal")
+    assert 'Consumption unconfirmed' in before and '78 kcal served (estimated)' in before
+    assert review_id not in before and waiting_id not in before and "Manual meal yesterday" not in before
+    pending = client.get("/r/2/pending-review").text
+    assert review_id in pending and waiting_id in pending and estimated_id not in pending
+    assert client.get(data).headers["X-Pending-Review-Count"] == "2"
+
+    def calories(html):
+        return re.search(r'class="goal goal-kcal">.*?class="big">(\d+)', html, re.S)[1]
+
+    assert calories(before) == "52"  # 26 kcal manually logged plus half of the earlier 52 kcal meal.
+    form = {"food_id": "legacy:banana", "served_weight": "100", "remaining_weight": "50"}
+    for _ in range(2):
+        assert client.post(f"/capture/m/{review_id}/manual", data=form).status_code == 200
+    fragment = client.get(data)
+    assert fragment.headers["X-Pending-Review-Count"] == "1"
+    after = fragment.text
+    assert after.count(f'id="capture-{review_id}"') == after.count(f'id="capture-{estimated_id}"') == 1
+    assert after.count(f'/capture/meals/{review_id}/served/frame_00.jpg') == 1
+    assert after.count('Consumption confirmed') == 3 and after.count('Consumption unconfirmed') == 1
+    assert after.index(f'id="capture-{review_id}"') < after.index("Manual meal today")
+    assert f'/capture/m/{review_id}?edit=1#food-editor">Edit entry' in after
+    assert f'/capture/m/{estimated_id}?edit=1#food-editor">Review entry' in after
+    assert "Banana" in after and "50 g" in after and calories(after) == "96"  # 52 + 44.5, using the existing rounding.
+    historical = client.get("/r/2/data?day=2026-12-10").text
+    assert "<h2>Meals</h2>" in historical and "Manual meal yesterday" in historical
+    assert review_id not in historical and estimated_id not in historical
+
+    restarted = create_app(db_path=app.config["DB"], meals_root=app.config["MEALS"], today=day)
+    assert restarted.test_client().get(data).text == after
+    with restarted.app_context():
+        db = restarted.db()
+        assert db.execute("SELECT count(*) FROM meals WHERE capture_id=?", (review_id,)).fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM meals WHERE capture_id=?", (estimated_id,)).fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("has_database_serving", [True, False])

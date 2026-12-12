@@ -1,5 +1,20 @@
 # AssistVision project status
 
+## 11 December 2026 · Unified Dashboard meals
+
+- The Dashboard lists served estimates and confirmed meals together, newest first, under **Today's Meals** or **Meals** for a historical date. Each card shows its consumption status, photo when available, weight, and nutrition. Confirming a capture keeps its card and changes its action from **Review entry** to **Edit entry**. Standalone meals can also be edited in place.
+- Pending Review still holds captures that need identification or quantities. The unified list uses the same confirmed meal rows for daily totals as before. An isolated Chrome check confirmed that automatic refresh replaces a served estimate with exactly one confirmed card.
+- The offline suite passed 131 tests and 16 subtests with one existing experiment warning. Dashboard regressions cover chronologically mixed entries, confirmation and repeat submissions, date filtering, standalone edits, accurate confirmed intake, and visibility after reopening the same database in a new Flask app.
+- The 11 December totals reconcile to eight distinct saved meal items: 8,257.04 kcal, 777.91 g fat, 76.24 g protein, and 241.94 g carbohydrates before rounding. Two confirmed servings account for 6,875.86 kcal and 729.82 g fat. INDB ASC247 contributed 2,327.95 kcal and 243.49 g fat at 353.5 g. ASC248 contributed 4,547.90 kcal and 486.32 g fat at 697.8 g. AssistVision derives the serving weights from the source's per-serving and per-100-g energy values, rounds weight to 0.1 g, and scales the per-100-g nutrients. The outliers are present in the published serving values. The audit found one saved item per meal and left the source data and live records intact. [ASC247 source](https://www.anuvaad.org.in/nutrition-fact/fried-fish-indian-style-tali-hui-machli/) · [ASC248 source](https://www.anuvaad.org.in/nutrition-fact/fried-fish-and-chips-english-style-tali-hui-machli-aur-chips/)
+
+## Task 7 Extension · Phase 1 · Automatic Flask server discovery
+
+- Implemented authenticated UDP discovery on `feature/portable-networking`. The Station firmware discovers the current Flask IPv4 address and HTTP port on UDP 45831. The normal Flask command starts the responder with the HTTP listener. The existing upload token authenticates discovery with a fresh HMAC-SHA256 challenge and still authenticates the one JPEG POST per button press.
+- The firmware checks the reply's signed address against its UDP source, rejects ambiguous results, and probes again before each upload. It backs off while Flask is unavailable and leaves failed photos out of subsequent uploads. Camera settings and the Task 8 recognition and confirmation pipeline are preserved.
+- The full offline suite passed 129 tests and 16 subtests with one existing experiment warning. The host C++ test passed response validation and ambiguity checks. A same-host Windows LAN broadcast reached Flask started with a dynamically allocated HTTP port. The signed reply advertised that port, unauthenticated upload returned HTTP 401, and authenticated upload returned HTTP 201 and queued one original JPEG for resident 42 in a temporary database.
+- The AI Thinker target `esp32:esp32:esp32cam` compiled with Arduino CLI 1.6.0 and ESP32 core 4.0.0 using build-only placeholder credentials. The build used 1,251,827 bytes of program storage (39%) and 74,428 bytes of global RAM (22%). The firmware uses the core's PSA HMAC API.
+- **Physical verification pending.** The [discovery guide](firmware/DISCOVERY.md) documents one-time firmware upload, Windows Firewall settings, the wire format, and the Station-mode verification checklist. AP transfer and other portable-networking work remain pending.
+
 ## 11 December 2026 · Task 8 complete · Automatic Food Recognition and Dashboard Integration
 
 - The project owner reported passing the remaining physical ESP32-CAM tests in Station mode. Verification covered automatic recognition, Dashboard and Pending Review routing, meal weight confirmation, background processing with the browser closed, and restart behavior.
@@ -11,7 +26,7 @@
 ### Pending work outside Task 8
 
 - Task 3 still covers camera quality and focus optimization.
-- Task 7 Extension still covers portable networking and automatic server discovery.
+- Task 7 Extension discovery awaits physical verification. Portable networking beyond Station-mode discovery remains pending.
 - Automatic JPEG transfer in AP mode remains pending.
 - Battery integration, deep sleep, and spectacle mounting remain pending.
 
