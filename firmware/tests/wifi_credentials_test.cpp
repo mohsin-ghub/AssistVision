@@ -39,12 +39,16 @@ void testValidation() {
 }
 
 void testInitialFallback() {
+  const std::string maxSsid(32, 'x');
+  const std::string rawKey(64, 'a');
   Networks saved = {};
-  assert(!connectAndSave("test-initial", "fixture-initial", tryNetwork).connected);
+  assert(!connectAndSave(maxSsid.c_str(), rawKey.c_str(), tryNetwork).connected);
   assert(fake_nvs::namespaces.empty());
-  assert(connect("test-initial", "fixture-initial").storage == WriteResult::Saved);
+  assert(connect(maxSsid.c_str(), rawKey.c_str()).storage == WriteResult::Saved);
   assert(load(saved) == LoadResult::Loaded && saved.count == 1);
-  assert(std::strcmp(saved.entries[0].ssid, "test-initial") == 0);
+  assert(saved.entries[0].ssid == maxSsid && saved.entries[0].password == rawKey);
+  assert(load(saved) == LoadResult::Loaded);
+  assert(fake_nvs::writes == 1);
   fake_nvs::namespaces.clear();
   fake_nvs::writes = 0;
   attempts.clear();
@@ -87,6 +91,7 @@ void testStorageAndSelection() {
 
   assert(connect("test-second", "").storage == WriteResult::Saved);
   assert(load(saved) == LoadResult::Loaded && saved.count == 2);
+  assert(std::strcmp(saved.entries[0].ssid, "test-second") == 0 && saved.entries[0].password[0] == '\0');
   attempts.clear();
   availableNetwork = "test-legacy";
   acceptedPassphrase = "fixture-old";
@@ -149,10 +154,12 @@ void testInvalidRecordsAndUnavailableStorage() {
   assert(load(saved) == LoadResult::Unavailable && saved.count == 0);
   const auto unavailable = connect("test-network", "");
   assert(unavailable.connected && unavailable.storage == WriteResult::StorageError);
+  assert(wifi_credentials::remove("test-legacy") == WriteResult::StorageError);
   fake_nvs::failOpen = false;
 
   fake_nvs::failRead = true;
   assert(load(saved) == LoadResult::Invalid && saved.count == 0);
+  assert(saved.entries[0].ssid[0] == '\0' && saved.entries[0].password[0] == '\0');
   assert(wifi_credentials::remove("test-legacy") == WriteResult::Invalid);
   assert(record.bytes == validRecord.bytes);
   fake_nvs::failRead = false;
