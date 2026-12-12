@@ -4,7 +4,46 @@
 
 using namespace assistvision_discovery;
 
+static void testNetworkSelection() {
+  assert(selectInterface(true, false, true) == Interface::Station);
+  assert(selectInterface(false, true, true) == Interface::AccessPoint);
+  assert(selectInterface(true, true, true) == Interface::None);
+  assert(selectInterface(true, false, false) == Interface::None);
+  assert(selectInterface(false, true, false) == Interface::None);
+  assert(selectInterface(false, false, true) == Interface::None);
+
+  const Network ap{4, Interface::AccessPoint, {192, 168, 4, 1}, {255, 255, 255, 0}};
+  const Network station{4, Interface::Station, {10, 0, 10, 20}, {255, 255, 254, 0}};
+  const uint8_t laptop[] = {192, 168, 4, 37};
+  const uint8_t differentSubnet[] = {192, 168, 5, 37};
+  const uint8_t stationHost[] = {10, 0, 11, 9};
+  const uint8_t apBroadcast[] = {192, 168, 4, 255};
+  const uint8_t stationBroadcast[] = {10, 0, 11, 255};
+  uint8_t actual[4];
+  ap.broadcast(actual);
+  assert(std::memcmp(actual, apBroadcast, sizeof(actual)) == 0);
+  station.broadcast(actual);
+  assert(std::memcmp(actual, stationBroadcast, sizeof(actual)) == 0);
+  assert(ap.contains(laptop) && !ap.contains(differentSubnet) && !ap.contains(stationHost));
+  assert(station.contains(stationHost) && !station.contains(laptop));
+
+  Network changed = ap;
+  assert(changed == ap);
+  ++changed.generation;  // A disconnect or mode round trip can retain the same IPv4 address.
+  assert(!(changed == ap));
+  changed = ap;
+  changed.interface = Interface::Station;
+  assert(!(changed == ap));
+  changed = ap;
+  changed.address[3] = 2;
+  assert(!(changed == ap));
+  changed = ap;
+  changed.netmask[2] = 254;
+  assert(!(changed == ap));
+}
+
 int main() {
+  testNetworkSelection();
   const uint8_t nonce[NONCE_BYTES] = {1, 2, 3};
   const uint8_t replayNonce[NONCE_BYTES] = {4, 5, 6};
   const uint8_t wifi[] = {192, 168, 10, 5};

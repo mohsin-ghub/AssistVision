@@ -672,8 +672,10 @@ static esp_err_t index_handler(httpd_req_t *req) {
   }
 }
 
-void startCameraServer() {
+void startCameraServer(esp_err_t (*setupPage)(httpd_req_t *), esp_err_t (*setupSubmit)(httpd_req_t *)) {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  const auto default_stack_size = config.stack_size;
+  if (setupSubmit) config.stack_size = 6144;
   config.max_uri_handlers = 16;
 
   httpd_uri_t index_uri = {
@@ -834,10 +836,21 @@ void startCameraServer() {
     httpd_register_uri_handler(camera_httpd, &greg_uri);
     httpd_register_uri_handler(camera_httpd, &pll_uri);
     httpd_register_uri_handler(camera_httpd, &win_uri);
+    if (setupPage && setupSubmit) {
+      httpd_uri_t setup_uri = {};
+      setup_uri.uri = "/wifi/setup";
+      setup_uri.method = HTTP_GET;
+      setup_uri.handler = setupPage;
+      httpd_register_uri_handler(camera_httpd, &setup_uri);
+      setup_uri.method = HTTP_POST;
+      setup_uri.handler = setupSubmit;
+      httpd_register_uri_handler(camera_httpd, &setup_uri);
+    }
   }
 
   config.server_port += 1;
   config.ctrl_port += 1;
+  config.stack_size = default_stack_size;
   log_i("Starting stream server on port: '%u'", config.server_port);
   if (httpd_start(&stream_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(stream_httpd, &stream_uri);

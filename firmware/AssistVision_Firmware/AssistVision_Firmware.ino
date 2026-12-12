@@ -1,16 +1,23 @@
 #include <Arduino.h>
+#include <atomic>
 #include <cstring>
 #include "esp_camera.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <WiFi.h>
+#include "lwip/sockets.h"
 
 // The board header selects the AI Thinker pin map. Credentials are local to this sketch.
 #include "board_config.h"
 #include "secrets.h"
 #include "server_discovery.h"
+#include "jpeg_upload.h"
+#include "wifi_credentials.h"
+#include "wifi_provisioning.h"
+#include "wifi_setup_form.h"
 
 #if __has_include("upload_config.h")
 #include "upload_config.h"
@@ -19,20 +26,23 @@
 #endif
 
 // CameraWebServer handlers and flash LED setup are defined in app_httpd.cpp.
-void startCameraServer();
+void startCameraServer(esp_err_t (*setupPage)(httpd_req_t *), esp_err_t (*setupSubmit)(httpd_req_t *));
 void setupLedFlash();
 
 constexpr uint8_t BUTTON_PIN = 13;
 constexpr unsigned long BUTTON_DEBOUNCE_MS = 50;
 constexpr int UPLOAD_TIMEOUT_MS = 3000;
 constexpr size_t UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
+constexpr unsigned long STATION_ATTEMPT_MS = 12000;
+constexpr unsigned long STATION_RETRY_MS = 5000;
 
 static bool lastButtonReading;
 static bool buttonPressed;
 static unsigned long lastButtonChangeMs;
 static TaskHandle_t buttonCaptureTask = nullptr;
+static std::atomic<uint32_t> stationIpEvents{ 0 };
 
-// Set false to join the Station network configured in secrets.h instead.
+// Set true to force the camera AP for development or testing.
 constexpr bool USE_ACCESS_POINT = false;
 constexpr char AP_SSID[] = "AssistVision_CAM";
 const IPAddress AP_IP(192, 168, 4, 1);
@@ -44,9 +54,9 @@ struct UploadResult {
 };
 
 static bool startAccessPoint() {
-  const size_t passwordLength = std::strlen(apPassword);
-  if (passwordLength < 8 || passwordLength > 63) {
-    Serial.println("Wi-Fi AP failed: set an AP password of 8 to 63 bytes in secrets.h.");
+  const DiscoveryPause pause;
+  if (!wifi_setup::validApPassword(apPassword)) {
+    Serial.println("Wi-Fi AP failed: set an AP password of 8 to 63 printable ASCII characters in secrets.h.");
     return false;
   }
   if (!WiFi.mode(WIFI_AP)) {
@@ -55,89 +65,166 @@ static bool startAccessPoint() {
   }
   if (!WiFi.softAPConfig(AP_IP, AP_IP, AP_SUBNET)) {
     Serial.println("Wi-Fi AP failed: could not configure 192.168.4.1/24.");
+    WiFi.mode(WIFI_OFF);
     return false;
   }
   if (!WiFi.softAP(AP_SSID, apPassword)) {
     Serial.println("Wi-Fi AP failed: could not start AssistVision_CAM.");
+    WiFi.mode(WIFI_OFF);
     return false;
   }
   return true;
 }
 
-static void startStation() {
-  WiFi.mode(WIFI_STA);
-  WiFi.onEvent([](arduino_event_id_t event) {
-    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED || event == ARDUINO_EVENT_WIFI_STA_LOST_IP ||
-        event == ARDUINO_EVENT_WIFI_STA_GOT_IP) discoveryNetworkChanged();
-  });
-  WiFi.begin(ssid, password);
-  WiFi.setSleep(false);
-
-  Serial.print("WiFi connecting");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+static bool startStation() {
+  // Only the explicit post-connection save may persist Station credentials.
+  WiFi.persistent(false);
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.println("Wi-Fi Station failed: could not enable Station mode.");
+    return false;
   }
-  Serial.println();
-  Serial.println("WiFi connected");
+  WiFi.setAutoReconnect(false);  // The Station worker owns retries and network selection.
+  WiFi.setSleep(false);
+  return true;
+}
+
+static bool connectStationNetwork(const char *network, const char *passphrase) {
+  const DiscoveryPause pause;
+  const bool wasAssociated = WiFi.STA.connected();
+  if (!WiFi.disconnect(false, false, 500) && wasAssociated) return false;
+  const uint32_t previousIpEvents = stationIpEvents.load();
+  WiFi.begin(network, passphrase);
+  const unsigned long started = millis();
+  while (millis() - started < STATION_ATTEMPT_MS) {
+    if (stationIpEvents.load() != previousIpEvents && WiFi.status() == WL_CONNECTED) {
+      wifi_ap_record_t accessPoint = {};
+      if (esp_wifi_sta_get_ap_info(&accessPoint) == ESP_OK && std::strncmp(reinterpret_cast<const char *>(accessPoint.ssid), network, sizeof(accessPoint.ssid)) == 0) {
+        return true;
+      }
+    }
+    delay(100);
+  }
+  WiFi.disconnect(false, false, 500);
+  return false;
+}
+
+static void printCameraAddress(const IPAddress &ip, bool accessPoint) {
+  Serial.printf("Wi-Fi mode: %s\n", accessPoint ? "Access Point (AP)" : "Station (STA)");
+  if (!USE_ACCESS_POINT && !accessPoint) {
+    wifi_ap_record_t accessPoint = {};
+    if (esp_wifi_sta_get_ap_info(&accessPoint) == ESP_OK) {
+      // The associated AP record has its own SSID field, separate from credentials.
+      Serial.print("Wi-Fi SSID: ");
+      Serial.write(accessPoint.ssid, strnlen(reinterpret_cast<const char *>(accessPoint.ssid), 32));
+      Serial.println();
+    }
+  }
+  Serial.print("IP address: ");
+  Serial.println(ip);
+  Serial.print("Camera Ready! Use 'http://");
+  Serial.print(ip);
+  Serial.println("' to connect");
+}
+
+static void maintainStationConnection(void *) {
+  using namespace wifi_credentials;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      Networks saved = {};
+      const LoadResult source = load(saved);
+      ConnectionResult result;
+      if (saved.count > 0) {
+        Serial.printf("Wi-Fi Station: trying up to %u saved networks.\n", static_cast<unsigned>(saved.count));
+        result = connectSaved(saved, source, connectStationNetwork);
+      } else {
+        if (source == LoadResult::Invalid) Serial.println("Wi-Fi storage: saved record is invalid.");
+        if (source == LoadResult::Unavailable) Serial.println("Wi-Fi storage: unavailable or uninitialized.");
+        Serial.println("Wi-Fi Station: trying initial fallback credentials.");
+        result = connectAndSave(ssid, password, connectStationNetwork);
+      }
+      if (result.connected) {
+        if (result.storage == WriteResult::Saved) Serial.println("Wi-Fi storage: saved networks updated.");
+        else if (result.storage != WriteResult::Unchanged) Serial.println("Wi-Fi storage: saved networks could not be updated.");
+        printCameraAddress(WiFi.localIP(), false);
+      } else {
+        Serial.println("Wi-Fi Station: connection attempts finished. Starting AssistVision_CAM.");
+        if (startAccessPoint()) {
+          printCameraAddress(WiFi.softAPIP(), true);
+          wifi_provisioning::run(connectStationNetwork);
+          if (WiFi.status() == WL_CONNECTED) printCameraAddress(WiFi.localIP(), false);
+        } else {
+          WiFi.mode(WIFI_STA);
+          delay(STATION_RETRY_MS);
+        }
+      }
+    }
+    delay(500);
+  }
 }
 
 static UploadResult uploadButtonJpeg(const uint8_t *data, size_t size) {
-  if (USE_ACCESS_POINT) return {0, "skipped: automatic AP-mode JPEG transfer is pending"};
-  if (WiFi.status() != WL_CONNECTED) {
-    return {0, "failed: Wi-Fi disconnected"};
-  }
   if (size > UPLOAD_MAX_BYTES) {
-    return {0, "failed: JPEG exceeds 4 MiB"};
+    return { 0, "failed: JPEG exceeds 4 MiB" };
   }
 
   char url[64];
-  if (const char *failure = discoverUploadUrl(ESP32_UPLOAD_TOKEN, url, sizeof(url))) {
-    return {0, failure};
+  ifreq interface = {};
+  if (const char *failure = discoverUploadUrl(ESP32_UPLOAD_TOKEN, url, sizeof(url), interface)) {
+    return { 0, failure };
   }
   esp_http_client_config_t config = {};
   config.url = url;
   config.method = HTTP_METHOD_POST;
   config.timeout_ms = UPLOAD_TIMEOUT_MS;
+  config.if_name = &interface;
   config.disable_auto_redirect = true;
   config.max_authorization_retries = -1;
   esp_http_client_handle_t http = esp_http_client_init(&config);
   if (!http) {
-    return {0, "failed: HTTP client could not start"};
+    return { 0, "failed: HTTP client could not start" };
   }
 
-  const int length = static_cast<int>(size);
-  // Send exactly one request and read only its status. A retry could save the JPEG twice.
   int httpCode = 0;
-  if (esp_http_client_set_header(http, "Content-Type", "image/jpeg") == ESP_OK &&
-      esp_http_client_set_header(http, "Authorization", "Bearer " ESP32_UPLOAD_TOKEN) == ESP_OK &&
-      esp_http_client_open(http, length) == ESP_OK &&
-      esp_http_client_write(http, reinterpret_cast<const char *>(data), length) == length &&
-      esp_http_client_fetch_headers(http) >= 0) {
-    httpCode = esp_http_client_get_status_code(http);
+  if (esp_http_client_set_header(http, "Content-Type", "image/jpeg") == ESP_OK && esp_http_client_set_header(http, "Authorization", "Bearer " ESP32_UPLOAD_TOKEN) == ESP_OK) {
+    const unsigned long started = millis();
+    const auto ready = [http, started]() {
+      const unsigned long elapsed = millis() - started;
+      return elapsed < UPLOAD_TIMEOUT_MS && discoveredNetworkCurrent() && esp_http_client_set_timeout_ms(http, UPLOAD_TIMEOUT_MS - elapsed) == ESP_OK;
+    };
+    httpCode = jpeg_upload::sendOnce(
+      data, size, ready,
+      [http](size_t bytes) {
+        return esp_http_client_open(http, static_cast<int>(bytes)) == ESP_OK;
+      },
+      [http](const uint8_t *chunk, size_t bytes) {
+        return esp_http_client_write(http, reinterpret_cast<const char *>(chunk), static_cast<int>(bytes));
+      },
+      [http]() {
+        return esp_http_client_fetch_headers(http) >= 0 ? esp_http_client_get_status_code(http) : 0;
+      });
   }
   esp_http_client_cleanup(http);
 
   if (httpCode == 201) {
-    return {httpCode, "succeeded"};
+    return { httpCode, "succeeded" };
   }
   invalidateDiscoveredServer();
   if (httpCode == 401 || httpCode == 403) {
-    return {httpCode, "failed: authentication or access denied"};
+    return { httpCode, "failed: authentication or access denied" };
   }
   if (httpCode > 0) {
-    return {httpCode, "failed: server did not return 201"};
+    return { httpCode, "failed: server did not return 201" };
   }
-  if (!USE_ACCESS_POINT && WiFi.status() != WL_CONNECTED) {
-    return {0, "failed: Wi-Fi disconnected"};
+  if (!discoveredNetworkCurrent()) {
+    return { 0, "failed: Wi-Fi interface changed during upload" };
   }
-  return {0, "failed: no HTTP response (connection, send, or timeout)"};
+  return { 0, "failed: no HTTP response (connection, send, or timeout)" };
 }
 
 static void captureButtonJpegs(void *) {
   for (;;) {
     // Consume one notification per press and keep frame waits off the button polling loop.
-    if (!ulTaskNotifyTake(pdFALSE, USE_ACCESS_POINT ? portMAX_DELAY : pdMS_TO_TICKS(250))) {
+    if (!ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(250))) {
       pollServerDiscovery(ESP32_UPLOAD_TOKEN);
       continue;
     }
@@ -154,8 +241,7 @@ static void captureButtonJpegs(void *) {
     const size_t width = frame->width;
     const size_t height = frame->height;
     const uint8_t *data = frame->buf;
-    const bool validJpeg = frame->format == PIXFORMAT_JPEG && data && size > 4 && width && height &&
-                           data[0] == 0xFF && data[1] == 0xD8 && data[size - 2] == 0xFF && data[size - 1] == 0xD9;
+    const bool validJpeg = frame->format == PIXFORMAT_JPEG && data && size > 4 && width && height && data[0] == 0xFF && data[1] == 0xD8 && data[size - 2] == 0xFF && data[size - 1] == 0xD9;
     const unsigned long captureDuration = millis() - startedAt;
     if (!validJpeg) {
       esp_camera_fb_return(frame);
@@ -274,23 +360,27 @@ void setup() {
   setupLedFlash();
 #endif
 
+  WiFi.onEvent([](arduino_event_id_t event) {
+    if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) stationIpEvents.fetch_add(1);
+    if (event == ARDUINO_EVENT_WIFI_STA_STOP || event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED || event == ARDUINO_EVENT_WIFI_STA_LOST_IP || event == ARDUINO_EVENT_WIFI_STA_GOT_IP || event == ARDUINO_EVENT_WIFI_AP_START || event == ARDUINO_EVENT_WIFI_AP_STOP || event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED || event == ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED) {
+      discoveryNetworkChanged();
+    }
+  });
+
   if (USE_ACCESS_POINT) {
     if (!startAccessPoint()) {
       WiFi.mode(WIFI_OFF);
       Serial.println("Camera web server not started.");
       return;
     }
-  } else {
-    startStation();
+  } else if (!startStation()) {
+    Serial.println("Camera web server not started.");
+    return;
   }
 
-  const IPAddress ip = USE_ACCESS_POINT ? WiFi.softAPIP() : WiFi.localIP();
-  Serial.printf("Wi-Fi mode: %s\n", USE_ACCESS_POINT ? "Access Point (AP)" : "Station (STA)");
-  Serial.print("IP address: ");
-  Serial.println(ip);
-
   // Keep GET /capture on port 80 and GET /stream on port 81 for AssistVision.
-  startCameraServer();
+  startCameraServer(USE_ACCESS_POINT ? nullptr : wifi_provisioning::page,
+                    USE_ACCESS_POINT ? nullptr : wifi_provisioning::submit);
 
   // Match the HTTP tasks' priority so streaming does not outrank a waiting button capture.
   if (xTaskCreate(captureButtonJpegs, "button_capture", 4096, nullptr, tskIDLE_PRIORITY + 5, &buttonCaptureTask) != pdPASS) {
@@ -298,9 +388,11 @@ void setup() {
     Serial.println("Button capture task could not start");
   }
 
-  Serial.print("Camera Ready! Use 'http://");
-  Serial.print(ip);
-  Serial.println("' to connect");
+  if (USE_ACCESS_POINT) {
+    printCameraAddress(WiFi.softAPIP(), true);
+  } else if (xTaskCreate(maintainStationConnection, "station_wifi", 6144, nullptr, tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
+    Serial.println("Wi-Fi Station: connection task could not start.");
+  }
 }
 
 void loop() {

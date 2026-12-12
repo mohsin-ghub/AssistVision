@@ -14,6 +14,7 @@ RESPONSE = b"AVR1"
 NONCE_BYTES = 16
 MAC_BYTES = 32
 REQUEST_BYTES = 4 + NONCE_BYTES + 4 + MAC_BYTES
+OBSERVATION_TTL = 90
 PRIVATE_NETWORKS = tuple(IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
@@ -44,15 +45,34 @@ def reply_to_peer(target, http_address, http_port, nonce, key):
     return True
 
 
+class CameraObservation:
+    """Share the last authenticated camera address between UDP and HTTP threads."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._address = None
+        self._expires_at = 0
+
+    def record(self, address):
+        with self._lock:
+            self._address = address
+            self._expires_at = time.monotonic() + OBSERVATION_TTL
+
+    def current(self):
+        with self._lock:
+            return self._address if time.monotonic() < self._expires_at else None
+
+
 class DiscoveryResponder:
     """Run one bounded UDP responder for a live HTTP listener."""
 
-    def __init__(self, host, http_port, token, logger, *, udp_port=PORT):
+    def __init__(self, host, http_port, token, logger, *, udp_port=PORT, camera=None):
         self.host = host
         self.http_port = http_port
         self.token = token
         self.logger = logger
         self.udp_port = udp_port
+        self.camera = camera
         self._thread = None
         self._stop = threading.Event()
 
@@ -130,7 +150,9 @@ class DiscoveryResponder:
                     continue
                 try:
                     if reply_to_peer(target, http_address, self.http_port, nonce, key):
-                        seen[nonce] = now + 30
+                        if self.camera is not None:
+                            self.camera.record(peer)
+                        seen[nonce] = time.monotonic() + OBSERVATION_TTL
                 except OSError:
                     # A Wi-Fi or Ethernet route can disappear while a request is in flight.
                     continue

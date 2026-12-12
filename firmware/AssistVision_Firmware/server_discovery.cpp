@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <atomic>
 #include <cstdio>
+#include "esp_netif.h"
 #include "esp_random.h"
 #include "lwip/sockets.h"
 #include "psa/crypto.h"
@@ -17,9 +18,8 @@ constexpr unsigned long MAX_BACKOFF_MS = 16000;
 constexpr psa_algorithm_t DISCOVERY_MAC = PSA_ALG_HMAC(PSA_ALG_SHA_256);
 
 std::atomic<uint32_t> networkGeneration{0};
-uint32_t observedGeneration = 0;
-IPAddress localAddress;
-IPAddress netmask;
+std::atomic<unsigned> networkPauses{0};
+assistvision_discovery::Network observed;
 Endpoint cached;
 unsigned long lastProbe = 0;
 unsigned long probeInterval = 0;
@@ -31,23 +31,44 @@ bool configured(const char *token) {
          std::strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::strlen(token);
 }
 
-bool privateAddress(const uint8_t *address) {
-  return address[0] == 10 || (address[0] == 172 && address[1] >= 16 && address[1] <= 31) ||
-         (address[0] == 192 && address[1] == 168);
+assistvision_discovery::Network currentNetwork() {
+  if (networkPauses.load()) return {};
+  assistvision_discovery::Network network;
+  network.generation = networkGeneration.load();
+  const wifi_mode_t mode = WiFi.getMode();
+  const bool station = (mode & WIFI_MODE_STA) != 0;
+  const bool ap = (mode & WIFI_MODE_AP) != 0;
+  const bool ready = (mode == WIFI_STA && WiFi.status() == WL_CONNECTED) ||
+                     (mode == WIFI_AP && WiFi.AP.started());
+  network.interface = selectInterface(station, ap, ready);
+  if (network.interface == Interface::None) return {};
+
+  NetworkInterface &interface = station ? static_cast<NetworkInterface &>(WiFi.STA) : WiFi.AP;
+  const IPAddress ip = interface.localIP();
+  const IPAddress mask = interface.subnetMask();
+  for (size_t i = 0; i < sizeof(network.address); ++i) {
+    network.address[i] = ip[i];
+    network.netmask[i] = mask[i];
+  }
+  if (!privateAddress(network.address) || mask == IPAddress() || networkPauses.load() ||
+      networkGeneration.load() != network.generation || WiFi.getMode() != mode) return {};
+  return network;
 }
 
 bool refreshNetwork() {
-  const uint32_t generation = networkGeneration.load();
-  const IPAddress address = WiFi.status() == WL_CONNECTED ? WiFi.localIP() : IPAddress();
-  const IPAddress mask = address != IPAddress() ? WiFi.subnetMask() : IPAddress();
-  if (generation != observedGeneration || address != localAddress || mask != netmask) {
-    observedGeneration = generation;
-    localAddress = address;
-    netmask = mask;
+  const auto network = currentNetwork();
+  if (!(network == observed)) {
+    observed = network;
     invalidateDiscoveredServer();
   }
-  const uint8_t bytes[] = {address[0], address[1], address[2], address[3]};
-  return privateAddress(bytes) && mask != IPAddress();
+  return network.interface != Interface::None;
+}
+
+bool getInterfaceName(ifreq &name) {
+  if (!discoveredNetworkCurrent()) return false;
+  auto *netif = observed.interface == Interface::Station ? WiFi.STA.netif() : WiFi.AP.netif();
+  return netif && esp_netif_get_netif_impl_name(netif, name.ifr_name) == ESP_OK &&
+         discoveredNetworkCurrent();
 }
 
 struct DiscoveryKey {
@@ -77,15 +98,13 @@ sockaddr_in udpAddress(const uint8_t *address, uint16_t port) {
   return result;
 }
 
-const char *probe(const char *token, Endpoint &endpoint) {
+const char *probe(const char *token, Endpoint &endpoint, const ifreq &interface) {
   uint8_t request[REQUEST_BODY_BYTES + MAC_BYTES];
   std::memcpy(request, "AVQ1", 4);
   esp_fill_random(request + 4, NONCE_BYTES);
   uint8_t broadcast[4];
-  for (size_t i = 0; i < 4; ++i) {
-    request[ADDRESS_OFFSET + i] = localAddress[i];
-    broadcast[i] = localAddress[i] | static_cast<uint8_t>(~netmask[i]);
-  }
+  std::memcpy(request + ADDRESS_OFFSET, observed.address, sizeof(observed.address));
+  observed.broadcast(broadcast);
   DiscoveryKey key(token);
   size_t macSize = 0;
   if (!key.imported || psa_mac_compute(key.id, DISCOVERY_MAC, request, REQUEST_BODY_BYTES,
@@ -99,7 +118,9 @@ const char *probe(const char *token, Endpoint &endpoint) {
   const auto local = udpAddress(request + ADDRESS_OFFSET, 0);
   const auto target = udpAddress(broadcast, DISCOVERY_PORT);
   if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enable, sizeof(enable)) != 0 ||
+      setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &interface, sizeof(interface)) != 0 ||
       bind(fd, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) != 0 ||
+      !discoveredNetworkCurrent() ||
       sendto(fd, request, sizeof(request), MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(&target), sizeof(target))
         != sizeof(request)) {
     close(fd);
@@ -108,7 +129,7 @@ const char *probe(const char *token, Endpoint &endpoint) {
 
   const unsigned long started = millis();
   Responses responses;
-  while (millis() - started < RESPONSE_WINDOW_MS && networkGeneration.load() == observedGeneration &&
+  while (millis() - started < RESPONSE_WINDOW_MS && networkGeneration.load() == observed.generation &&
          !responses.ambiguous) {
     uint8_t packet[RESPONSE_BODY_BYTES + MAC_BYTES + 1];
     sockaddr_in remote = {};
@@ -118,9 +139,7 @@ const char *probe(const char *token, Endpoint &endpoint) {
     if (length > 0 && remote.sin_family == AF_INET) {
       uint8_t source[4];
       std::memcpy(source, &remote.sin_addr.s_addr, sizeof(source));
-      bool onSubnet = privateAddress(source);
-      for (size_t i = 0; i < 4; ++i) onSubnet &= (source[i] & netmask[i]) == (localAddress[i] & netmask[i]);
-      if (onSubnet) {
+      if (observed.contains(source)) {
         responses.observe(packet, length, request + 4, source, [&key](const uint8_t *body, size_t bytes, const uint8_t *mac) {
           return psa_mac_verify(key.id, DISCOVERY_MAC, body, bytes, mac, MAC_BYTES) == PSA_SUCCESS;
         });
@@ -129,7 +148,7 @@ const char *probe(const char *token, Endpoint &endpoint) {
     delay(5);
   }
   close(fd);
-  if (networkGeneration.load() != observedGeneration || WiFi.status() != WL_CONNECTED || WiFi.localIP() != localAddress) {
+  if (!discoveredNetworkCurrent()) {
     return "Wi-Fi changed during discovery";
   }
   if (responses.ambiguous) return "multiple authenticated AssistVision servers answered";
@@ -138,9 +157,9 @@ const char *probe(const char *token, Endpoint &endpoint) {
   return nullptr;
 }
 
-const char *findServer(const char *token) {
+const char *findServer(const char *token, ifreq &interface) {
   Endpoint endpoint;
-  const char *failure = probe(token, endpoint);
+  const char *failure = getInterfaceName(interface) ? probe(token, endpoint, interface) : "Wi-Fi interface changed before discovery";
   lastProbe = millis();
   if (failure) {
     if (lastFailure != failure) Serial.printf("Server discovery: %s\n", failure);
@@ -158,6 +177,16 @@ const char *findServer(const char *token) {
 }
 }  // namespace
 
+DiscoveryPause::DiscoveryPause() {
+  networkPauses.fetch_add(1);
+  discoveryNetworkChanged();
+}
+
+DiscoveryPause::~DiscoveryPause() {
+  discoveryNetworkChanged();
+  networkPauses.fetch_sub(1);
+}
+
 void discoveryNetworkChanged() {
   networkGeneration.fetch_add(1);
 }
@@ -170,17 +199,24 @@ void invalidateDiscoveredServer() {
 }
 
 void pollServerDiscovery(const char *token) {
-  if (configured(token) && refreshNetwork() && millis() - lastProbe >= probeInterval) findServer(token);
+  if (configured(token) && refreshNetwork() && millis() - lastProbe >= probeInterval) {
+    ifreq interface = {};
+    findServer(token, interface);
+  }
 }
 
-const char *discoverUploadUrl(const char *token, char *url, size_t size) {
+bool discoveredNetworkCurrent() {
+  return observed.interface != Interface::None && currentNetwork() == observed;
+}
+
+const char *discoverUploadUrl(const char *token, char *url, size_t size, ifreq &interface) {
   if (!configured(token)) return "discovery upload token is missing or invalid";
   if (!refreshNetwork()) return "Wi-Fi has no supported private IPv4 connection";
   if (lastFailure && millis() - lastProbe < probeInterval) return lastFailure;
   // Use a new nonce and collect all responses before every JPEG. A cached IP
   // alone cannot authorize an upload after a DHCP reassignment.
-  if (const char *failure = findServer(token)) return failure;
-  if (networkGeneration.load() != observedGeneration) return "Wi-Fi changed after discovery";
+  if (const char *failure = findServer(token, interface)) return failure;
+  if (!discoveredNetworkCurrent()) return "Wi-Fi changed after discovery";
   const int written = std::snprintf(url, size, "http://%u.%u.%u.%u:%u/capture/esp32/upload",
                                     cached.ip[0], cached.ip[1], cached.ip[2], cached.ip[3], cached.port);
   return written >= 0 && static_cast<size_t>(written) < size ? nullptr : "discovered upload URL is too long";
