@@ -47,7 +47,7 @@ import meal_catalog
 import portion_review
 import food_memory
 import esp32_queue
-from esp32_discovery import DiscoveryResponder
+from esp32_discovery import CameraObservation, DiscoveryResponder
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import glasses_client
@@ -147,6 +147,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     if start_esp32_worker is None:
         start_esp32_worker = db_path is None and meals_root is None
     app = Flask(__name__)
+    esp32_camera = app.extensions["esp32_camera"] = CameraObservation()
     app.config["DB"] = db_path or os.environ.get("CARE_DB", os.path.join(os.path.dirname(__file__), "care.db"))
     app.config["TODAY"] = today
     app.config["MEALS"] = meals_root or os.environ.get("MEALS_ROOT", os.path.join(ROOT, "data", "meals"))
@@ -2212,7 +2213,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             return save_camera_frames(target, frames, "upload", "manual-upload")
         return save_camera_frames(target, frames, "webcam", "browser-webcam", request.form.get("framesize"))
 
-    def esp32_address():
+    @app.get("/capture/esp32/discovery")
+    def esp32_discovery_status():
+        ip = esp32_camera.current()
+        return jsonify(ip=str(ip) if ip is not None else None, fresh=ip is not None), 200, {"Cache-Control": "no-store"}
+
+    def esp32_address(*, check_discovery=False):
         payload = request.get_json(silent=True)
         address = payload.get("ip") if isinstance(payload, dict) else None
         try:
@@ -2221,6 +2227,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             ip = None
         if ip is None or not any(ip in network for network in CAMERA_NETWORKS):
             abort(make_response(jsonify(error="Enter a local IPv4 camera address, such as 192.168.1.5."), 400))
+        if check_discovery and payload.get("automatic") is True and ip != esp32_camera.current():
+            abort(make_response(jsonify(error="The detected ESP32-CAM address changed or expired. Select Connect to check again."), 409))
         return str(ip)
 
     def esp32_response(ip, port, path, media_type):
@@ -2248,7 +2256,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.post("/capture/esp32/stream")
     def esp32_stream():
-        connection, upstream = esp32_response(esp32_address(), 81, "/stream", "multipart/x-mixed-replace")
+        connection, upstream = esp32_response(esp32_address(check_discovery=True), 81, "/stream", "multipart/x-mixed-replace")
 
         def stream_frames():
             try:
@@ -2462,7 +2470,7 @@ if __name__ == "__main__":
             if application.config["ANALYSE"] != "off":
                 application.start_esp32_worker()
             with DiscoveryResponder(server.socket.getsockname()[0], server.server_port, application.config["ESP32_UPLOAD_TOKEN"],
-                                    application.logger):
+                                    application.logger, camera=application.extensions["esp32_camera"]):
                 server.serve_forever()
         finally:
             application.stop_esp32_worker()

@@ -1,6 +1,6 @@
 # AssistVision project status
 
-## 11 December 2026 · Unified Dashboard meals
+## 11 December 2026 · Unified Dashboard meals complete
 
 - The Dashboard lists served estimates and confirmed meals together, newest first, under **Today's Meals** or **Meals** for a historical date. Each card shows its consumption status, photo when available, weight, and nutrition. Confirming a capture keeps its card and changes its action from **Review entry** to **Edit entry**. Standalone meals can also be edited in place.
 - Pending Review still holds captures that need identification or quantities. The unified list uses the same confirmed meal rows for daily totals as before. An isolated Chrome check confirmed that automatic refresh replaces a served estimate with exactly one confirmed card.
@@ -13,7 +13,25 @@
 - The firmware checks the reply's signed address against its UDP source, rejects ambiguous results, and probes again before each upload. It backs off while Flask is unavailable and leaves failed photos out of subsequent uploads. Camera settings and the Task 8 recognition and confirmation pipeline are preserved.
 - The full offline suite passed 129 tests and 16 subtests with one existing experiment warning. The host C++ test passed response validation and ambiguity checks. A same-host Windows LAN broadcast reached Flask started with a dynamically allocated HTTP port. The signed reply advertised that port, unauthenticated upload returned HTTP 401, and authenticated upload returned HTTP 201 and queued one original JPEG for resident 42 in a temporary database.
 - The AI Thinker target `esp32:esp32:esp32cam` compiled with Arduino CLI 1.6.0 and ESP32 core 4.0.0 using build-only placeholder credentials. The build used 1,251,827 bytes of program storage (39%) and 74,428 bytes of global RAM (22%). The firmware uses the core's PSA HMAC API.
-- **Physical verification pending.** The [discovery guide](firmware/DISCOVERY.md) documents one-time firmware upload, Windows Firewall settings, the wire format, and the Station-mode verification checklist. AP transfer and other portable-networking work remain pending.
+- **Physical discovery verified on home Wi-Fi and mobile hotspot.** The project owner confirmed that the ESP32-CAM successfully discovered and authenticated the Flask server in Station mode on both networks.
+- Mobile hotspot discovery initially failed because Windows classified the hotspot connection as Public. Changing the trusted personal hotspot connection to Private resolved discovery. The existing Windows Firewall rules apply only to the Private profile and restrict remote addresses to the local subnet.
+- **Explicit laptop IP-change verification deferred at the project owner's request.** The step to change the laptop's DHCP address on the same subnet and confirm rediscovery and an HTTP 201 upload with the same firmware and configuration remains unverified. The [discovery guide](firmware/DISCOVERY.md) documents one-time firmware upload, Windows Firewall settings, the wire format, and the Station-mode verification checklist. Automatic JPEG transfer in AP mode remains pending.
+
+## Task 7E.2 Phase 2A — Persistent Wi-Fi Credential Storage
+
+- **Implemented on `feature/wifi-provisioning`.** Station startup reads one versioned record from the ESP32 Preferences `assistvision` namespace. The record stores the network name and password together. Missing, incomplete, unreadable, or invalid records use the initial `secrets.h` fallback. The fallback is saved only after Station mode receives an IP address. A valid saved record is used without rewriting it, and a failed connection leaves the stored record alone. Station mode uses RAM-only Wi-Fi driver configuration to avoid implicit credential writes. The module's clear function removes only its own record and has no runtime caller in this phase.
+- Station boot diagnostics report the credential source, storage outcome, connected SSID, and IP address without printing passwords or authentication tokens. Phase 2A supports one saved Wi-Fi network. Multiple-network storage, the Wi-Fi provisioning webpage, the setup hotspot, and runtime mode switching remain future work. The existing AP mode remains available through the compile-time setting.
+- **Automated verification.** The full offline Python suite passed 131 tests and 16 subtests with the existing experiment warning. The Wi-Fi credential and discovery protocol C++ host tests passed. The credential tests exercise validation limits, missing and malformed records, failed reads and writes, read-only loads, open networks, and removal of only the credential record.
+- **Firmware compilation.** Arduino CLI 1.6.0 with ESP32 core 4.0.0 compiled both modes for the AI Thinker `esp32:esp32:esp32cam` board using temporary sketches and build-only placeholders. Station used 1,254,511 bytes of flash (39%) and 74,428 bytes of global RAM (22%). AP used 1,055,783 bytes of flash (33%) and 60,708 bytes of global RAM (18%). No firmware was uploaded.
+- **Physically verified by the project owner.** Saved Wi-Fi credentials survived power loss and remained intact while Wi-Fi was temporarily unavailable. Station diagnostics reported the connected SSID.
+
+## Capture page · Bidirectional ESP32-CAM IP discovery
+
+- **Implemented.** Flask remembers one Station-mode camera address in memory for 90 seconds. A probe updates the record only when its HMAC and signed source IP validate, its nonce passes the replay check, and the reply sends successfully. Accepted probes refresh the address or replace it if the IP changes. The responder retains accepted nonces for 90 seconds. Both the address and replay cache start empty after Flask restarts. The existing packet format has no timestamp, so replay rejection applies during the in-process nonce window.
+- Capture defaults to Automatic discovery and checks the non-cached status endpoint when the ESP32-CAM is selected, every five seconds while waiting on the visible page, and immediately before connecting. Flask rechecks the address before opening an automatic preview. Capture reports a live preview after the first valid JPEG frame and uses that preview's address for associated stills. Manual IP entry remembers its own address and supports the existing AP address, `192.168.4.1`.
+- **Automated verification.** The full offline suite passed 134 tests and 16 subtests with the existing experiment warning. Tests cover authentication and reply failures, nonce replay, refresh and expiry, address replacement, empty state on a new Flask instance, manual AP override, reconnect, and keeping preview and still requests on the same address. The Capture script ran with simulated browser and network fixtures.
+- **Physically verified by the project owner.** Authenticated Flask discovery and automatic ESP32 IP detection on the Capture page worked. Live preview, manual image capture, physical button uploads, and Dashboard integration worked. Old camera IP observations expired correctly, and automatic discovery recovered after both ESP32 and Flask restarts.
+- **Deferred and unverified on hardware.** Actual laptop IP address change, actual ESP32 IP address change, initial NVS credential saving after the first successful Wi-Fi connection, and AP-mode compatibility with the updated implementation.
 
 ## 11 December 2026 · Task 8 complete · Automatic Food Recognition and Dashboard Integration
 
@@ -26,7 +44,7 @@
 ### Pending work outside Task 8
 
 - Task 3 still covers camera quality and focus optimization.
-- Task 7 Extension discovery awaits physical verification. Portable networking beyond Station-mode discovery remains pending.
+- The remaining Task 7 networking hardware checks are listed under **Capture page · Bidirectional ESP32-CAM IP discovery**.
 - Automatic JPEG transfer in AP mode remains pending.
 - Battery integration, deep sleep, and spectacle mounting remain pending.
 

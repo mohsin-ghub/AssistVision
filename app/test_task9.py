@@ -70,7 +70,9 @@ class CaptureTests(TestCase):
         webcam = re.search(r'<div id="webcamSettings"[^>]*>(.*?)</div>', page, re.S)[1]
         self.assertIn('<option value="esp32-cam">ESP32-CAM (Wi-Fi)</option>', glasses)
         self.assertIn('<option value="burst">AssistVision glasses (burst capture)</option>', glasses)
-        self.assertIn('value="192.168.1.5"', glasses)
+        self.assertIn('<option value="automatic">Automatic discovery</option>', glasses)
+        self.assertIn('<option value="manual">Manual IP address</option>', glasses)
+        self.assertIn('placeholder="192.168.4.1"', glasses)
         self.assertIn('<option value="">Default camera</option>', webcam)
         self.assertNotIn("esp32-cam", webcam)
         upstream = self.esp32_response("multipart/x-mixed-replace; boundary=cam")
