@@ -1,6 +1,6 @@
-# Task 7 Extension, Phase 1 · Local Flask discovery
+# Local Flask discovery and ESP32 button uploads
 
-Physical verification is pending. This phase targets Station mode on the AI Thinker ESP32-CAM. The camera and laptop must share a trusted private IPv4 subnet that permits broadcast and device-to-device traffic.
+The AI Thinker ESP32-CAM uses the same discovery protocol in Station mode and on its `AssistVision_CAM` access point. The camera and Flask host must share a trusted private IPv4 subnet that permits broadcast and device-to-device traffic. For AP operation, join `AssistVision_CAM` from the laptop running Flask. The camera address is `192.168.4.1`, and the laptop can use its DHCP-assigned address.
 
 ## Start AssistVision
 
@@ -14,7 +14,7 @@ Flask starts the discovery listener after it binds HTTP. The listener runs in on
 
 On Windows, allow inbound **UDP 45831** and **TCP 5000** on the trusted **Private** profile, scoped to **Local subnet**. Use the configured HTTP port if it differs from 5000. In **Windows Defender Firewall with Advanced Security → Inbound Rules → New Rule**, create a rule for each protocol and port. Existing HTTP rules can be reused. Keep Public profile access and router port forwarding disabled. AssistVision leaves firewall configuration to the operator. [Microsoft firewall rule instructions](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/configure#-create-an-inbound-port-rule)
 
-## Upload the Station firmware once
+## Install the firmware once
 
 1. Keep `USE_ACCESS_POINT = false` in `firmware/AssistVision_Firmware/AssistVision_Firmware.ino`. Keep the existing local `secrets.h` and `upload_config.h` beside the sketch. The new firmware uses the existing shared upload token and ignores any legacy `ESP32_UPLOAD_URL` in that header.
 2. If `upload_config.h` is missing on a new installation, run `& .\.venv\Scripts\python.exe firmware\configure_esp32_upload.py` once. The script generates a shared token without asking for, or storing, a laptop address. If Flask and the sketch are built on different computers, copy the same ignored header locally. Use the same token for Flask and firmware. The standard setup needs no environment override.
@@ -33,9 +33,9 @@ Version 1 uses fixed binary records. Each HMAC is HMAC-SHA256 over the preceding
 | Request, 56 bytes | `AVQ1` (4), random nonce (16), camera IPv4 bytes (4), HMAC (32) |
 | Reply, 58 bytes | `AVR1` (4), same nonce (16), reply source IPv4 bytes (4), HTTP port in network byte order (2), HMAC (32) |
 
-The responder checks the claimed camera address against the request source and keeps up to 512 recently answered nonces for 30 seconds. The camera accepts replies only within the current 400 ms window and only for that request's fresh nonce. If a network event changes the connection, or HTTP fails after discovery, the cached endpoint is cleared. Idle checks also let a camera that booted first find Flask later. When discovery fails, retries back off from 1 to 16 seconds. One button press sends at most one JPEG POST, including when the connection fails after the server may have accepted the image.
+The responder checks the claimed camera address against the request source and keeps up to 512 recently answered nonces for 90 seconds. The camera accepts replies only within the current 400 ms window and only for that request's fresh nonce. Discovery and upload sockets use the selected interface. A network change invalidates the result, and AP+Station provisioning pauses discovery and uploads. Idle checks let a camera that booted first find Flask later. Failed discovery probes back off from 1 to 16 seconds. One button press sends at most one JPEG POST, including when the connection fails after the server may have accepted the image.
 
-Authenticated discovery establishes the destination for the existing HTTP request. HTTP still carries the Bearer token and JPEG without encryption, so devices that can observe or intercept local traffic are outside this phase's trust model. Use only a trusted LAN. Guest Wi-Fi, client isolation, some hotspots, routed subnets, or overlapping Ethernet and Wi-Fi routes can prevent discovery. There is no fixed-address fallback. Automatic AP-mode uploads, provisioning, runtime mode switching, persistent failed-image storage, and idempotent upload retries remain pending. A failed photograph is released from camera memory. If Flask already accepted the POST before the connection failed, its copy remains in local storage.
+Authenticated discovery establishes the destination for the existing HTTP request. HTTP carries the Bearer token and JPEG without encryption, so use a trusted network. Guest Wi-Fi, client isolation, some hotspots, routed subnets, or overlapping Ethernet and Wi-Fi routes can prevent discovery. A failed photograph is released from camera memory. If Flask already accepted the POST before the connection failed, its copy remains in local storage. The camera never retries that photograph.
 
 ## Physical verification checklist
 
@@ -52,5 +52,7 @@ Authenticated discovery establishes the destination for the existing HTTP reques
 11. Open the existing manual still capture and live stream. Verify both during normal operation and after rediscovery.
 12. With the browser closed, take another photo. Open the Dashboard and verify exactly one served estimate or Pending Review entry for the correct resident.
 13. Verify that the new uploads have no confirmed intake record. Explicitly confirm one meal and check that only one meal appears for that capture.
+
+For AP verification, exhaust the saved networks or use the forced AP build. Join `AssistVision_CAM` from the Flask laptop and start Flask with the existing Private-profile firewall rules. Confirm that Capture automatically detects `192.168.4.1`, then verify a button upload, preview, and manual capture. Repeat with Flask stopped and restarted. In the normal build, try a failed provisioning attempt and verify that the next press works after AP-only mode returns. After successful provisioning, reconnect the laptop to the Station network and verify a new button upload there.
 
 If a test fails, record the HTTP status or discovery diagnostic and whether the network permits UDP broadcasts between clients. Keep header contents and authentication values out of the report.

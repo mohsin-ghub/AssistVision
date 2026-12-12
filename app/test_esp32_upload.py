@@ -79,9 +79,10 @@ def test_upload_without_residents_preserves_original_and_warns(receiver, jpeg, c
         assert app.claim_esp32_upload() is None
 
 
-def test_repeated_uploads_get_unique_files(receiver, jpeg):
+@pytest.mark.parametrize("address", ["192.168.10.12", "192.168.4.1"])
+def test_repeated_uploads_get_unique_files(receiver, jpeg, address):
     app, inbox = receiver
-    results = [upload(app, jpeg) for _ in range(3)]
+    results = [upload(app, jpeg, environ_overrides={"REMOTE_ADDR": address}) for _ in range(3)]
     assert all(result.status_code == 201 for result in results)
     names = {result.get_json()["filename"] for result in results}
     assert len(names) == 3

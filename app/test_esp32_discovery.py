@@ -39,7 +39,8 @@ def test_request_requires_exact_packet_authenticated_nonce_and_sender():
         assert discovery.authenticate(malformed, ip, KEY) is None
 
 
-def test_capture_discovery_status_tracks_only_accepted_probes_and_resets(tmp_path, monkeypatch):
+@pytest.mark.parametrize("second", ["10.23.0.4", "192.168.4.1"])
+def test_capture_discovery_status_tracks_only_accepted_probes_and_resets(tmp_path, monkeypatch, second):
     def new_app():
         return create_app(tmp_path / "test.db", meals_root=tmp_path / "meals", start_esp32_worker=False)
 
@@ -50,7 +51,6 @@ def test_capture_discovery_status_tracks_only_accepted_probes_and_resets(tmp_pat
     clock = SimpleNamespace(now=100)
     monkeypatch.setattr(discovery, "time", SimpleNamespace(monotonic=lambda: clock.now))
     first = "192.168.10.12"
-    second = "10.23.0.4"
     nonce2, nonce3 = b"y" * 16, b"z" * 16
     replies = []
 
@@ -121,11 +121,11 @@ def test_capture_discovery_status_tracks_only_accepted_probes_and_resets(tmp_pat
     assert client.post("/capture/esp32/discovery").status_code == 405
 
 
-def test_automatic_preview_requires_the_current_address_but_manual_preview_does_not(tmp_path):
+@pytest.mark.parametrize("address", ["192.168.10.12", "192.168.4.1"])
+def test_automatic_preview_requires_the_current_address_but_manual_preview_does_not(tmp_path, address):
     app = create_app(tmp_path / "test.db", meals_root=tmp_path / "meals", start_esp32_worker=False)
     client = app.test_client()
     path = "/capture/esp32/stream"
-    address = "192.168.10.12"
     camera = app.extensions["esp32_camera"]
     with patch("app.HTTPConnection") as connect:
         connect.return_value.request.side_effect = OSError
@@ -216,7 +216,8 @@ def test_invalid_discovery_configuration_does_not_bind(host, port, token, monkey
 
 
 def test_response_uses_route_source_and_respects_explicit_http_interface(monkeypatch):
-    routes = {"192.168.10.12": "192.168.10.5", "10.2.0.3": "10.2.0.2", "172.17.0.12": "127.0.0.1"}
+    routes = {"192.168.10.12": "192.168.10.5", "10.2.0.3": "10.2.0.2", "192.168.4.1": "192.168.4.37",
+              "172.17.0.12": "127.0.0.1"}
     sent = []
 
     class RouteSocket:
@@ -239,11 +240,11 @@ def test_response_uses_route_source_and_respects_explicit_http_interface(monkeyp
             sent.append((self.target, packet))
 
     monkeypatch.setattr(discovery.socket, "socket", lambda *_: RouteSocket())
-    for peer in ("192.168.10.12", "10.2.0.3"):
+    for peer in ("192.168.10.12", "10.2.0.3", "192.168.4.1"):
         assert discovery.reply_to_peer((peer, 50222), IPv4Address("0.0.0.0"), 5030, NONCE, KEY)
         address = IPv4Address(routes[peer]).packed
         body = discovery.RESPONSE + NONCE + address + (5030).to_bytes(2, "big")
         assert sent[-1] == ((peer, 50222), body + hmac.digest(KEY, body, "sha256"))
     assert not discovery.reply_to_peer(("10.2.0.3", 50222), IPv4Address("192.168.10.5"), 5030, NONCE, KEY)
     assert not discovery.reply_to_peer(("172.17.0.12", 50222), IPv4Address("0.0.0.0"), 5030, NONCE, KEY)
-    assert len(sent) == 2
+    assert len(sent) == 3
