@@ -274,7 +274,7 @@ void setup() {
   lastButtonChangeMs = millis();
 
   // Configure camera pins, JPEG capture and frame buffer defaults.
-  camera_config_t config;
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
   config.pin_d0 = Y2_GPIO_NUM;
@@ -294,25 +294,23 @@ void setup() {
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.frame_size = FRAMESIZE_UXGA;
+  // Reserve room for larger /control frames on PSRAM boards, then select VGA below.
+  config.frame_size = FRAMESIZE_VGA;
   config.pixel_format = PIXFORMAT_JPEG;  // for streaming
   //config.pixel_format = PIXFORMAT_RGB565; // for face detection/recognition
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-  config.fb_location = CAMERA_FB_IN_PSRAM;
-  config.jpeg_quality = 12;
+  config.fb_location = CAMERA_FB_IN_DRAM;
+  config.jpeg_quality = 10;
   config.fb_count = 1;
   config.jpeg_buffer_size = 0;
 
   // Use PSRAM for larger, higher-quality JPEG buffers when available.
   if (config.pixel_format == PIXFORMAT_JPEG) {
     if (psramFound()) {
-      config.jpeg_quality = 10;
+      config.frame_size = FRAMESIZE_UXGA;
+      config.fb_location = CAMERA_FB_IN_PSRAM;
       config.fb_count = 2;
       config.grab_mode = CAMERA_GRAB_LATEST;
-    } else {
-      // Limit the frame size when PSRAM is not available
-      config.frame_size = FRAMESIZE_SVGA;
-      config.fb_location = CAMERA_FB_IN_DRAM;
     }
   } else {
     // Best option for face detection/recognition
@@ -335,15 +333,23 @@ void setup() {
   }
 
   sensor_t *s = esp_camera_sensor_get();
-  // Apply the working OV3660 orientation, brightness and saturation settings.
-  if (s->id.PID == OV3660_PID) {
-    s->set_vflip(s, 1);        // flip it back
-    s->set_brightness(s, 1);   // up the brightness just a bit
-    s->set_saturation(s, -2);  // lower the saturation
-  }
-  // drop down frame size for higher initial frame rate
+  // Button, HTTP stills and preview share this boot configuration.
   if (config.pixel_format == PIXFORMAT_JPEG) {
-    s->set_framesize(s, FRAMESIZE_QVGA);
+    int result = s->set_framesize(s, FRAMESIZE_VGA);
+    if (s->id.PID == OV3660_PID) {
+      result |= s->set_vflip(s, 1);
+      result |= s->set_brightness(s, 1);
+      result |= s->set_saturation(s, 0);
+      result |= s->set_contrast(s, 0);
+      result |= s->set_sharpness(s, 1);
+      result |= s->set_exposure_ctrl(s, 1);
+      result |= s->set_gain_ctrl(s, 1);
+      result |= s->set_whitebal(s, 1);
+    }
+    Serial.printf("Camera VGA setup: %s, %s, %u buffer(s)\n",
+                  result == 0 ? "OK" : "check /status",
+                  config.fb_location == CAMERA_FB_IN_PSRAM ? "PSRAM" : "DRAM",
+                  static_cast<unsigned>(config.fb_count));
   }
 
 #if defined(CAMERA_MODEL_M5STACK_WIDE) || defined(CAMERA_MODEL_M5STACK_ESP32CAM)
