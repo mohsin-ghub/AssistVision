@@ -63,3 +63,7 @@ secrets.h
 !.env.sample
 /app/*.db-*
 /firmware/AssistVision_Firmware/upload_config.h
+
+# Local project notes
+/COMPLETE_PROJECT_CONTEXT.md
+/PROJECT_STATUS.md
